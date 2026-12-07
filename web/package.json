@@ -1,0 +1,12 @@
+{
+  "dependencies": {
+    "openid-client": "6.9.1"
+  },
+  "engines": {
+    "node": ">=22"
+  },
+  "name": "happ-control",
+  "private": true,
+  "type": "module",
+  "version": "0.2.5"
+}

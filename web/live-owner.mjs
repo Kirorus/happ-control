@@ -1,0 +1,103 @@
+import {createConnection} from 'node:net';
+import {projectServerRows} from './server-management.mjs';
+const same=(a,b)=>JSON.stringify(a)===JSON.stringify(b);
+const caps=Object.freeze(['autostart','power','select','health-check','config-propose','config-apply','subscription-refresh','subscription-select']);
+function membershipFields(obj,fields){
+ return obj!==null&&typeof obj==='object'&&Object.getPrototypeOf(obj)===Object.prototype&&
+  Reflect.ownKeys(obj).length===fields.length&&fields.every(k=>Object.hasOwn(obj,k));
+}
+function membershipUrl(url){
+ if(typeof url!=='string'||url.length>4096||/[^A-Za-z0-9._~!$&'()*+,;=:@/?%-]/.test(url)||/%(?![0-9a-fA-F]{2})/.test(url))return false;
+ const m=/^https:\/\/([^/?]+)(\/[^?]*)/.exec(url);if(!m||m[1].length>253||m[2].startsWith('//')||m[2].split('/').some(p=>p==='.'||p==='..'))return false;
+ const labels=m[1].split('.'),tld=labels.at(-1);
+ if(labels.length<2||!labels.every(s=>/^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/.test(s))||!/^[a-z]{2,63}$/.test(tld)||['localhost','local','internal','lan','home','onion','test'].includes(tld))return false;
+ return !Array.from(url.matchAll(/%([a-f0-9]{2})/ig),m=>parseInt(m[1],16)).some(b=>b<=32||[127,35,37,46,47,63,64,92].includes(b));
+}
+function membershipValue(action,before){
+ const add=action.type==='subscription-add',v=action.value;
+ if(!membershipFields(action,['type','value'])||!membershipFields(v,add?['ticket','title','url']:['ticket','number'])||typeof v.ticket!=='string'||v.ticket.length!==64||/[^a-f0-9]/.test(v.ticket))throw Error('Operation rejected');
+ if(v.ticket!==before.catalogRevision)throw Error('Stale revision');
+ if(add){
+  const s=v.title;
+  if(typeof s!=='string'||s.length>80||s!==s.trim()||!/[\p{L}\p{N}]/u.test(s)||/[^\p{L}\p{N}\p{M}\p{So}\p{Zs}.,!&'()+_–—·-]/u.test(s)||/(?:\bwww\.|\b[a-f0-9]{20,}\b|[A-Za-z0-9_-]{24,}|secret|password|token)/i.test(s)||!membershipUrl(v.url))throw Error('Operation rejected');
+  return {ticket:v.ticket,title:s,url:v.url};
+ }
+ if(!Number.isSafeInteger(v.number)||v.number<1||v.number>2000||[before.selectedProfile,before.connectionProfile].includes(v.number))throw Error('Operation rejected');
+ return {ticket:v.ticket,number:v.number};
+}
+const membershipOps=['subscription-add','subscription-remove'];
+const membershipCaps=o=>o?.membershipAvailable===true&&typeof o.catalogRevision==='string'&&o.catalogRevision.length===64&&/^[a-f0-9]{64}$/.test(o.catalogRevision)&&
+ (o.running?Number.isSafeInteger(o.connectionProfile)&&o.connectionProfile>=1&&typeof o.connectedNode==='string':o.connectionProfile===null&&o.connectedNode===null&&o.connectedLabel===null&&!o.connectionPending)?[...caps,...membershipOps]:[...caps];
+const membershipExpected=({membershipAvailable,...raw})=>raw;
+const validRules=v=>Array.isArray(v)&&v.length<=1024&&new Set(v).size===v.length&&v.every(x=>typeof x==='string'&&x.length>0&&x.length<=253&&!/[\s\x00-\x1f]/.test(x));
+function project(reply){
+ const o=reply?.observed;
+ if(!o||typeof o.running!=='boolean'||typeof o.autostart!=='boolean'||typeof o.healthCheck!=='boolean'||!Array.isArray(o.serverIds)||o.serverIds.length>4096||!o.serverIds.every(x=>typeof x==='string'&&/^node-[1-9]\d{0,3}$/.test(x))||new Set(o.serverIds).size!==o.serverIds.length||!(o.selected===null||o.serverIds.includes(o.selected))||!validRules(o.exclusions))throw Error('Invalid broker observation');
+ const result={running:o.running,autostart:o.autostart,healthCheck:o.healthCheck,selected:o.selected,serverIds:[...o.serverIds],exclusions:[...o.exclusions]};
+ if(o.serverLabels!==undefined){if(!Array.isArray(o.serverLabels)||o.serverLabels.length!==o.serverIds.length||!o.serverLabels.every(x=>typeof x==='string'&&x.length>0&&x.length<=240&&!/[\x00-\x1f]/.test(x)))throw Error('Invalid labels');result.serverLabels=[...o.serverLabels];}
+ if(o.catalogRevision!==undefined){if(typeof o.catalogRevision!=='string'||!/^[a-f0-9]{64}$/.test(o.catalogRevision))throw Error('Invalid catalog revision');result.catalogRevision=o.catalogRevision;}
+ if(!Number.isSafeInteger(o.selectedProfile)||o.selectedProfile<1||o.selectedProfile>2000||typeof o.connectionPending!=='boolean'||!(o.connectionProfile===null||Number.isSafeInteger(o.connectionProfile)&&o.connectionProfile>=1&&o.connectionProfile<=2000)||!(o.connectedNode===null||typeof o.connectedNode==='string'&&/^node-[1-9]\d{0,3}$/.test(o.connectedNode))||!(o.connectedLabel===null||typeof o.connectedLabel==='string'&&o.connectedLabel.length>0&&o.connectedLabel.length<=120&&!/[\x00-\x1f]/.test(o.connectedLabel)))throw Error('Invalid profile observation');
+ Object.assign(result,{selectedProfile:o.selectedProfile,connectionProfile:o.connectionProfile,connectedNode:o.connectedNode,connectedLabel:o.connectedLabel,connectionPending:o.connectionPending});
+ if(Object.hasOwn(reply,'membershipAvailable')){
+  if(typeof reply.membershipAvailable!=='boolean')throw Error('Invalid broker observation');
+  result.membershipAvailable=reply.membershipAvailable;
+ }
+ return result;
+}
+export function brokerRequest(request,authorize=()=>true,socketPath){if(typeof socketPath!=='string'||!socketPath.startsWith('/'))throw Error('Explicit broker socket required');
+ return new Promise((resolve,reject)=>{
+ const sock=createConnection({path:socketPath});let text='',done=false;
+ const finish=(err,value)=>{if(done)return;done=true;sock.destroy();err?reject(err):resolve(value);};
+ const deadline=setTimeout(()=>finish(Error('Broker timeout')),115000);sock.once('close',()=>clearTimeout(deadline));sock.on('error',()=>finish(Error('Broker unavailable')));
+ sock.once('connect',()=>{try{if(authorize()!==true)throw Error();sock.end(JSON.stringify(request)+'\n');}catch{finish(Error('Operation rejected'));}});
+ sock.setEncoding('utf8');sock.on('data',chunk=>{text+=chunk;if(text.length>512*1024)finish(Error('Broker response too large'));});
+ sock.on('end',()=>{try{const result=JSON.parse(text);if(result.ok!==true)throw Error('Broker rejected');finish(null,result);}catch{finish(Error('Broker unavailable or rejected'));}});
+});}
+export function createLiveOwnerController(request=brokerRequest){
+ let state={schema:1,revision:0,observed:null,lastKnownGood:null,proposal:null,lastOperation:null,readOnly:false,capabilities:[...caps]},tail=Promise.resolve();
+ const snapshot=()=>{const copy=structuredClone(state),o=copy.observed;copy.capabilities=membershipCaps(o);if(o)delete o.membershipAvailable;if(o){const inventory={servers:o.serverIds.map((id,i)=>{const label=o.serverLabels?.[i]??id;const m=/^(.*) · ([a-z0-9-]{1,40})$/.exec(label),name=m?.[1]??label;return {id,selector:i+1,name:name.trim()&&name.length<=120&&!/[<>]|:\/\/|[\p{Cf}\p{Cc}]/u.test(name)?name:id,protocol:m?m[2]:'unknown',supported:!!m};})};copy.serverRows=projectServerRows(inventory).map(r=>({...r,supported:null,latency:r.protocol==='unknown'?{kind:null,ms:null,at:null,status:'unknown',endToEndVerified:false}:r.latency}));}return copy;};const queue=fn=>{const result=tail.then(fn);tail=result.catch(()=>{});return result;};
+ async function read(){try{return project(await request({op:'read'}));}catch{return null;}}
+ function update(o){if(!same(o,state.observed)){state={...state,observed:o,proposal:null,revision:state.revision+1};}}
+ return Object.freeze({snapshot,refresh:()=>state.lastOperation?.status==='pending'?Promise.resolve(snapshot()):queue(async()=>{if(state.lastOperation?.status!=='pending')update(await read());return snapshot();}),execute:(action,rev,authorize=()=>true)=>queue(async()=>{
+  if(rev!==state.revision)throw Error('Stale revision');
+  if(!action||Object.keys(action).length!==2||!membershipCaps(state.observed).includes(action.type)||!state.observed||state.lastOperation?.status==='pending')throw Error('Operation rejected');
+  const before=await read();if(!same(before,state.observed)){update(before);throw Error('Observation changed; reload revision');}
+  if(authorize()!==true)throw Error('Operation rejected');
+  const type=action.type,revision=state.revision+1;
+  if(membershipOps.includes(type)){
+   const value=membershipValue(action,before),desired=type==='subscription-add'?'add':String(value.number);
+   state={...state,revision,proposal:null,lastOperation:{revision,type,desired,status:'pending'}};
+   let confirmed=null;
+   try{
+    const reply=await request({op:type,value,expected:membershipExpected(before)},authorize),result=project(reply),ticket=reply.membershipTicket;
+    const shift=n=>value.number!==undefined&&n!==null&&n>value.number?n-1:n;
+    if(reply.ok===true&&typeof ticket==='string'&&ticket.length===64&&!/[^a-f0-9]/.test(ticket)&&ticket!==before.catalogRevision&&
+       same(result,{...before,catalogRevision:ticket,selectedProfile:shift(before.selectedProfile),connectionProfile:shift(before.connectionProfile)}))confirmed=result;
+   }catch{/* Uncertain completion. Only a fresh explicit action may dispatch again. */}
+   state={...state,observed:confirmed,lastOperation:{revision,type,desired,status:confirmed?'succeeded':'unknown'}};
+   return snapshot();
+  }
+  if(type==='config-propose'){
+   if(!action.value||Object.keys(action.value).length!==1||!validRules(action.value.exclusions))throw Error('Operation rejected');
+   const config={exclusions:[...action.value.exclusions]};state={...state,revision,proposal:{revision,config},lastOperation:{revision,type,status:'proposed',desired:config}};return snapshot();
+  }
+  let value=action.value,desired=value;
+  if(type==='select'){value=desired=action.id;if(!before.serverIds.includes(value))throw Error('Operation rejected');}
+  else if(type==='config-apply'){if(!state.proposal||action.proposalRevision!==state.proposal.revision)throw Error('Stale revision');desired=structuredClone(state.proposal.config);value=desired.exclusions;}
+  else if(['subscription-refresh','subscription-select'].includes(type)){
+   if(!value||Object.keys(value).length!==2||!Number.isSafeInteger(value.number)||value.number<1||value.number>2000||typeof value.ticket!=='string'||!/^[a-f0-9]{64}$/.test(value.ticket))throw Error('Operation rejected');
+   desired=String(value.number);
+  }else if(typeof value!=='boolean')throw Error('Operation rejected');
+  const key={autostart:'autostart',power:'running',select:'selected','health-check':'healthCheck','config-apply':'exclusions'}[type];
+  state={...state,revision,observed:['subscription-refresh','subscription-select'].includes(type)?before:null,proposal:null,lastOperation:{revision,type,status:'pending',desired}};
+  const complete=async()=>{
+   let result=null;try{result=project(await request({op:type,expected:membershipExpected(before),value},authorize));}catch{}
+   const comparable=o=>{if(!o)return null;const {connectionProfile,connectedNode,connectedLabel,connectionPending,...rest}=o;return rest;};
+   const success=['subscription-refresh','subscription-select'].includes(type)?result!==null&&result.running===before.running&&result.catalogRevision!==before.catalogRevision&&(type!=='subscription-select'||result.selectedProfile===value.number):same(comparable(result),comparable({...before,[key]:value}))&&(type!=='select'||!result.connectionPending);
+   state={...state,observed:result,lastKnownGood:success?{exclusions:result.exclusions}:state.lastKnownGood,lastOperation:{...state.lastOperation,status:!result?'unknown':success?'succeeded':'failed'}};
+   return snapshot();
+  };
+  if(type==='autostart')return complete();
+  void complete();return snapshot();
+ })});
+}

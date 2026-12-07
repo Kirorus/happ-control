@@ -1,0 +1,10 @@
+node_modules/
+.env
+.env.*
+settings.json
+owner-credential.txt
+maintenance-staging/
+maintenance-cli-version.json
+*.sock
+*.tar.gz
+__pycache__/
