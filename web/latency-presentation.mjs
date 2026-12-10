@@ -5,7 +5,7 @@ const timeValid=t=>Number.isSafeInteger(t)&&t>0;
 const msValid=m=>Number.isFinite(m)&&m>=0&&m<=7000;
 const sampleValid=s=>s&&timeValid(s.at)&&['measured','no-reply','unavailable'].includes(s.status)&&(s.status==='measured'?(msValid(s.ms)&&[1,2].includes(s.attempt)):s.ms===null&&(s.status==='unavailable'?s.attempt===0:s.attempt===2));
 export function checkedLatencyView(p,o){
- if(!latencyKey(o)||p?.kind!=='https-observatory-progress'||p.catalogRevision!==o.catalogRevision||JSON.stringify(p.connection)!==JSON.stringify(latencyRoute(o))||!['idle','running','complete','failed'].includes(p.status)||!(p.at===null||timeValid(p.at))||!Array.isArray(p.rows)||p.rows.length!==o.serverIds.length||p.total!==o.serverIds.length||!Number.isSafeInteger(p.done)||p.done<0||p.done>p.total||!p.rows.every((r,i)=>{
+ if(!latencyKey(o)||!['https-observatory-progress','icmp-progress'].includes(p?.kind)||p.catalogRevision!==o.catalogRevision||JSON.stringify(p.connection)!==JSON.stringify(latencyRoute(o))||!['idle','running','complete','failed'].includes(p.status)||!(p.at===null||timeValid(p.at))||!Array.isArray(p.rows)||p.rows.length!==o.serverIds.length||p.total!==o.serverIds.length||!Number.isSafeInteger(p.done)||p.done<0||p.done>p.total||!p.rows.every((r,i)=>{
   if(r?.id!==o.serverIds[i]||!Array.isArray(r.samples)||r.samples.length>8||!r.samples.every(sampleValid)||!(r.lastSuccess===null||(msValid(r.lastSuccess?.ms)&&timeValid(r.lastSuccess?.at))))return false;
   if(['pending','idle'].includes(r.status))return r.ms===null&&r.at===null&&r.attempt===0;
   if(r.status==='retrying')return r.ms===null&&timeValid(r.at)&&r.attempt===1;

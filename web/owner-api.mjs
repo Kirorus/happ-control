@@ -1,3 +1,4 @@
+import {modeSettingsContract} from './instance-mode.mjs';
 // Transport-independent, authenticated API contract. No listener, OIDC callback,
 // shell access or live adapter. The eventual HTTPS transport must limit body
 // size, parse JSON, reject duplicate headers and use only canonical exact paths.
@@ -7,7 +8,7 @@ function error(status,message){return response(status,{error:message});}
 const validVersion=v=>typeof v==='string'&&/^v(?:0|[1-9]\d{0,5})\.(?:0|[1-9]\d{0,5})\.(?:0|[1-9]\d{0,5})$/.test(v);
 const validDigest=v=>typeof v==='string'&&/^[a-f0-9]{64}$/.test(v);
 function exactBody(b){return b!==null&&typeof b==='object'&&!Array.isArray(b)&&Object.getPrototypeOf(b)===Object.prototype&&Reflect.ownKeys(b).length===2&&Object.hasOwn(b,'revision')&&Object.hasOwn(b,'action')&&Number.isSafeInteger(b.revision)&&b.revision>=0;}
-export function createOwnerApi({auth,controller,diagnostics,releaseCheck,releasePrepare,tunnelCheck,subscriptionFixture,serverPing,routingLibrary}){
+export function createOwnerApi({auth,modeSettings,controller,diagnostics,releaseCheck,releasePrepare,tunnelCheck,subscriptionFixture,serverPing,routingLibrary}){
  if(typeof auth?.authorize!=='function'||typeof auth?.logout!=='function'||typeof controller?.execute!=='function'||typeof controller?.snapshot!=='function')throw Error('Incomplete API dependencies');
  return async function handle(request){
   const authorization=auth.authorize(request);if(!authorization.ok)return error(authorization.status,'Access denied');
@@ -39,6 +40,15 @@ export function createOwnerApi({auth,controller,diagnostics,releaseCheck,release
    if(typeof releaseCheck!=='function')return error(404,'Release check not configured');
    try{const r=await releaseCheck();if(!auth.authorize(request).ok)return error(401,'Access denied');if(!validVersion(r.installed)||!validVersion(r.version)||!['update-available','up-to-date','installed-newer'].includes(r.status))return error(503,'Release check unavailable');return response(200,{installed:r.installed,version:r.version,status:r.status,applied:false});}catch{return error(503,'Release check unavailable');}
   }
+  if(path==='/api/health'){
+   if(method!=='GET')return error(405,'Method not allowed');
+   if(body!==undefined)return error(400,'Body not allowed');
+   if(typeof diagnostics!=='function')return error(404,'Diagnostics not configured');
+   try{const d=projectDiagnostics(await diagnostics());if(!auth.authorize(request).ok)return error(401,'Access denied');
+    const endpoint=p=>p?{listener:p.listener,https:p.https}:null;
+    return response(200,{sampledAt:d.sampledAt,running:d.happ.running,autostart:d.happ.autostart,mode:d.connectionMode?.applied?.mode??null,desired:d.connectionMode?.desired?.mode??null,routeReady:d.connectionMode?.applied?.mode==='tun'&&d.routes.internet?d.routes.internet.dev==='thapp':null,proxy:d.proxyHealth?{process:d.proxyHealth.process,routingUnchanged:d.proxyHealth.routingUnchanged??null,http:endpoint(d.proxyHealth.http),socks:endpoint(d.proxyHealth.socks)}:null});
+   }catch{return error(503,'Health unavailable');}
+  }
   if(path==='/api/diagnostics'){
    if(method!=='GET')return error(405,'Method not allowed');
    if(typeof diagnostics!=='function')return error(404,'Diagnostics not configured');
@@ -60,6 +70,16 @@ export function createOwnerApi({auth,controller,diagnostics,releaseCheck,release
    if(method!=='POST')return error(405,'Method not allowed');
    if(controller.snapshot()?.readOnly===true)return error(403,'Read-only console');
    if(!exactBody(body))return error(400,'Invalid operation');
+   if(modeSettingsContract.types.includes(body.action?.type)){
+    if(typeof modeSettings!=='function')return error(404,'Mode settings not configured');
+    let req;try{req=modeSettingsContract.request(body.action);}catch{return error(400,'Invalid mode settings request');}
+    const snapshot=controller.snapshot();
+    if(snapshot?.revision!==body.revision||snapshot?.lastOperation?.status==='pending')return error(409,'State changed; reload');
+    const authorized=()=>auth.authorize(request).ok===true;
+    if(!authorized())return error(401,'Access denied');
+    try{const reply=await modeSettings(req,authorized);if(!authorized())return error(401,'Access denied');return response(200,modeSettingsContract.result(reply,req));}
+    catch{return error(!authorized()?401:503,!authorized()?'Access denied':'Mode settings rejected or unavailable; reload before retrying');}
+   }
    if(['routing-library-put','routing-library-remove','routing-library-draft'].includes(body.action?.type)){
     if(!routingLibrary)return error(404,'Routing library not configured');
     try{const authorized=()=>auth.authorize(request).ok===true;const result=await routingLibrary.edit(body.action,authorized);if(!authorized())return error(401,'Access denied');return response(200,result);}catch(e){return error([400,401,409].includes(e?.status)?e.status:503,'Routing library unavailable');}

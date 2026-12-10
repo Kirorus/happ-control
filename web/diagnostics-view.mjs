@@ -1,3 +1,4 @@
+import {projectProxyHealth,projectInstanceMode} from './instance-mode.mjs';
 import {projectSubscriptionSnapshot} from './subscription-snapshot.mjs';
 const bool=v=>typeof v==='boolean'?v:null;
 function route(v){
@@ -9,7 +10,7 @@ function route(v){
 // A bounded, explicit public projection. Never return command output or peer data.
 export function projectDiagnostics(raw){
  if(raw?.mode!=='read-only'||typeof raw.sampledAt!=='string'||!Number.isFinite(Date.parse(raw.sampledAt)))throw Error('Invalid diagnostic sample');
- return {mode:'read-only',sampledAt:new Date(raw.sampledAt).toISOString(),happ:{version:typeof raw.happ?.version==='string'&&/^v\d{1,6}\.\d{1,6}\.\d{1,6}$/.test(raw.happ.version)?raw.happ.version:null,running:bool(raw.happ?.running),autostart:bool(raw.happ?.autostart)},tailscale:{running:bool(raw.tailscale?.running),exitNodeConfigured:bool(raw.tailscale?.exitNodeConfigured),healthWarningCount:Number.isSafeInteger(raw.tailscale?.healthWarningCount)&&raw.tailscale.healthWarningCount>=0?raw.tailscale.healthWarningCount:null},routes:{internet:route(raw.routes?.internet),lan:route(raw.routes?.lan),tailnet:route(raw.routes?.tailnet)},subscriptions:projectSubscriptionSnapshot(raw.subscriptions)};
+ return {mode:'read-only',...(raw.connectionMode===undefined?{}:{connectionMode:projectInstanceMode(raw.connectionMode),proxyHealth:projectProxyHealth(raw.proxyHealth)}),sampledAt:new Date(raw.sampledAt).toISOString(),happ:{version:typeof raw.happ?.version==='string'&&/^v\d{1,6}\.\d{1,6}\.\d{1,6}$/.test(raw.happ.version)?raw.happ.version:null,running:bool(raw.happ?.running),autostart:bool(raw.happ?.autostart)},tailscale:{running:bool(raw.tailscale?.running),exitNodeConfigured:bool(raw.tailscale?.exitNodeConfigured),healthWarningCount:Number.isSafeInteger(raw.tailscale?.healthWarningCount)&&raw.tailscale.healthWarningCount>=0?raw.tailscale.healthWarningCount:null},routes:{internet:route(raw.routes?.internet),lan:route(raw.routes?.lan),tailnet:route(raw.routes?.tailnet)},subscriptions:projectSubscriptionSnapshot(raw.subscriptions)};
 }
 // Coalesce simultaneous read-only requests; do not repeat host probes per page asset.
 export function createDiagnosticsProvider(collect,{ttlMs=5000,now=Date.now}={}){

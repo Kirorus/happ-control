@@ -17,6 +17,24 @@ import {createSecureTransport} from './secure-transport.mjs';
 import {createMetadataProvider} from './maintenance-metadata.mjs';
 import {createMaintenanceStage,observeCliVersion} from './maintenance-stage.mjs';
 import {CONTROL_REPOSITORY,downloadCandidates} from './maintenance-download.mjs';
+import {createWebUpdateSelection,createCliUpdateSelection,withWebUpdateApi} from './web-update.mjs';
+import {observeCliCatalog} from './cli-catalog.mjs';
+import {observeInstanceMode} from './instance-mode.mjs';
+import {createTunnelCheck} from './tunnel-check.mjs';
+import {spawn} from 'node:child_process';
+
+// Run the existing bounded ICMP worker as the already unprivileged web UID.
+// Private destinations are sent on stdin, never arguments, logs or HTTP.
+function measureIcmp(targets){
+ return new Promise((resolve,reject)=>{
+  const child=spawn('/usr/bin/python3',['-I','-B','/opt/happ-control/managed-operator/happ-server-ping.py','--series'],{cwd:'/',env:{PATH:'/usr/bin:/bin',LC_ALL:'C.UTF-8'},stdio:['pipe','pipe','ignore']});
+  let output='',done=false;const finish=(err,value)=>{if(done)return;done=true;clearTimeout(timer);if(err){child.kill();reject(Error('ICMP worker unavailable'));}else resolve(value);};
+  const timer=setTimeout(()=>finish(true),85000);
+  child.on('error',()=>finish(true));child.stdin.on('error',()=>finish(true));child.stdout.setEncoding('utf8');child.stdout.on('data',chunk=>{output+=chunk;if(output.length>65536)finish(true);});
+  child.on('close',code=>{try{if(code!==0)throw Error();finish(false,JSON.parse(output));}catch{finish(true);}});
+  child.stdin.end(JSON.stringify(targets));
+ });
+}
 
 async function privateDirectory(path){
  if(typeof path!=='string'||!isAbsolute(path)||resolve(path)!==path||await realpath(path)!==path)throw Error('Explicit private directory required');
@@ -24,22 +42,30 @@ async function privateDirectory(path){
  if(!info.isDirectory()||info.uid!==process.getuid()||(info.mode&0o077)!==0)throw Error('Private owned directory required');
 }
 
-export async function startFullRuntime({settingsPath,runtimeRoot,identityFetch,metadataFetch,controlRepository=CONTROL_REPOSITORY}={}){
+export async function startFullRuntime({settingsPath,runtimeRoot,identityFetch,metadataFetch,webUpdateCatalog,cliReleaseCatalog,managedSocket,controlRepository=CONTROL_REPOSITORY}={}){
  if(controlRepository!==CONTROL_REPOSITORY)throw Error('Unexpected control repository');
  await privateDirectory(runtimeRoot);
  const routing=join(runtimeRoot,'routing');await privateDirectory(routing);
  if(settingsPath!==join(runtimeRoot,'settings.json'))throw Error('Instance settings path required');
  const settings=await loadReadOnlySettings(settingsPath);
- const socketPath=join(runtimeRoot,'broker.sock');
+ const socketPath=managedSocket??join(runtimeRoot,'broker.sock');
  async function checkSocket(){
   await privateDirectory(runtimeRoot);
   const info=await lstat(socketPath);
-  if(!info.isSocket()||info.uid!==process.getuid())throw Error('Instance broker unavailable');
+  if(!info.isSocket()||info.uid!==(managedSocket===undefined?process.getuid():0))throw Error('Instance broker unavailable');
  }
  const request=async(req,authorize)=>{await checkSocket();return brokerRequest(req,authorize,socketPath);};
  const controller=createLiveOwnerController(request);
- const serverPing=createSubscriptionLatency({observe:()=>controller.refresh(),stream:async(frame,authorize)=>{await checkSocket();return streamLatency(frame,authorize,socketPath);}});
- const routingLibrary=createRoutingLibrary({directory:routing,fetchCatalog:async()=>{throw Error('External catalog provider not configured');}});
+ const serverPing=createSubscriptionLatency({observe:()=>controller.refresh(),kind:managedSocket===undefined?'https-observatory-progress':'icmp-progress',stream:async(frame,authorize)=>{
+  await checkSocket();if(managedSocket===undefined)return streamLatency(frame,authorize,socketPath);
+  const {targets}=await request({op:'ping-targets'},authorize);
+  if(authorize()!==true||!targets||!Array.isArray(targets.hosts)||targets.hosts.length>128)throw Error('ICMP catalog unavailable');
+  const latency=await measureIcmp(targets);
+  if(!latency||!Array.isArray(latency.rows)||latency.rows.length>256)throw Error('Invalid ICMP result');
+  for(const row of latency.rows)frame({ok:true,kind:'latency-row',catalogRevision:latency.catalogRevision,row});
+  frame({ok:true,kind:'latency-complete',catalogRevision:latency.catalogRevision});
+ }});
+ const routingLibrary=createRoutingLibrary({directory:routing});
  async function subscriptionSummary(){
   let f;try{
    await privateDirectory(runtimeRoot);
@@ -52,21 +78,28 @@ export async function startFullRuntime({settingsPath,runtimeRoot,identityFetch,m
   }catch{return null;}finally{await f?.close();}
  }
  const diagnostics=async()=>{
+  if(managedSocket!==undefined){try{const result=await request({op:'diagnostics'});return result.diagnostics;}catch{/* no verified managed state */}}
   const {observed}=await controller.refresh();
-  return {mode:'read-only',sampledAt:new Date().toISOString(),happ:{running:observed?.running,autostart:observed?.autostart},subscriptions:await subscriptionSummary()};
+  return {mode:'read-only',sampledAt:new Date().toISOString(),happ:{running:observed?.running,autostart:observed?.autostart},subscriptions:await subscriptionSummary(),connectionMode:observeInstanceMode(cliReleaseCatalog)};
  };
  const pkg=JSON.parse(await readFile(new URL('./package.json',import.meta.url),'utf8'));
  // CLI version is an explicit administrator observation, never a probe of a
  // host binary or an inference from the control package version.
- const maintenanceObserve=createMetadataProvider({controlRepository,fetcher:metadataFetch,observe:async()=>({control:{ownership:'external',installed:'v'+pkg.version},cli:await observeCliVersion(runtimeRoot),arch:process.arch})});
+ const maintenanceObserve=createMetadataProvider({controlRepository,fetcher:metadataFetch,observe:async()=>({control:{ownership:'external',installed:'v'+pkg.version},cli:cliReleaseCatalog===undefined?await observeCliVersion(runtimeRoot):observeCliCatalog(cliReleaseCatalog),arch:process.arch})});
  const maintenanceDownloads={...createMaintenanceStage({runtimeRoot}),candidates:downloadCandidates};
- const services={controller,serverPing,routingLibrary,diagnostics,maintenanceObserve,maintenanceDownloads};
+ const webUpdates=webUpdateCatalog===undefined?undefined:createWebUpdateSelection({runtimeRoot,catalogDirectory:webUpdateCatalog});
+ const cliUpdates=webUpdateCatalog===undefined||cliReleaseCatalog===undefined?undefined:createCliUpdateSelection({runtimeRoot,catalogDirectory:cliReleaseCatalog,webCatalogDirectory:webUpdateCatalog});
+ const tunnelCheck=managedSocket===undefined?undefined:createTunnelCheck({observe:async()=>{
+  const observed=(await controller.refresh()).observed;if(observed?.connectionMode!=='tun'||!observed.running)return null;
+  const d=await diagnostics();return {running:observed.running,selected:observed.selected,route:d.connectionMode?.applied?.mode==='tun'?d.routes?.internet?.dev:null};
+ }});
+ const services={controller,modeSettings:managedSocket===undefined?undefined:request,serverPing,routingLibrary,diagnostics,maintenanceObserve,maintenanceDownloads,webUpdates,cliUpdates,tunnelCheck};
  let server;
  if(settings.authMode==='local'){
   const {origin,localVerifier}=settings;
   const auth=createAuthBoundary({issuer:origin,origin,ownerSubject:'local-owner',verifyIdentity:createLocalIdentityVerifier({origin,localVerifier})});
   const ownerApi=withMaintenanceApi({next:createOwnerApi({auth,...services}),authorize:auth.authorize,observe:maintenanceObserve,downloads:maintenanceDownloads});
-  server=createSecureTransport({origin,ownerApi,ownerConsole:true,loginFlow:{mode:'local',complete:auth.establishSession}});
+  server=createSecureTransport({origin,ownerApi:withWebUpdateApi({next:ownerApi,authorize:auth.authorize,selection:webUpdates,cliSelection:cliUpdates}),ownerConsole:true,loginFlow:{mode:'local',complete:auth.establishSession}});
  }else{
   const {composeOwnerTransport}=await import('./owner-transport.mjs');
   server=await composeOwnerTransport({...settings,...services,identityFetch});
@@ -77,7 +110,8 @@ export async function startFullRuntime({settingsPath,runtimeRoot,identityFetch,m
 async function main(){
  if(process.getuid()===0||process.argv.length!==3)throw Error('Unprivileged instance directory required');
  const runtimeRoot=process.argv[2];
- const server=await startFullRuntime({runtimeRoot,settingsPath:join(runtimeRoot,'settings.json')});
+ const systemInstance=runtimeRoot==='/var/lib/happ-control/web';
+ const server=await startFullRuntime({runtimeRoot,settingsPath:join(runtimeRoot,'settings.json'),...(systemInstance?{webUpdateCatalog:'/opt/happ-control/web-update',cliReleaseCatalog:'/opt/happ-control/cli-release',managedSocket:'/run/happ-control-managed-broker.sock'}:{})});
  console.log('Happ Control runtime candidate listening on loopback');
  for(const signal of ['SIGTERM','SIGINT'])process.once(signal,()=>server.close());
 }

@@ -31,7 +31,8 @@ export function checkedLatencyFrame(frame,o,rows,complete){
  return {id:r.id,status:r.status,ms:r.ms,at:r.at,attempt:r.attempt};
 }
 
-export function createSubscriptionLatency({observe,stream=streamLatency,now=Date.now}){
+export function createSubscriptionLatency({observe,stream=streamLatency,now=Date.now,kind='https-observatory-progress'}){
+ if(!['https-observatory-progress','icmp-progress'].includes(kind))throw Error('Unknown latency type');
  let active=null;const history=new Map();
  const lookup=key=>history.get(key);
  const save=(key,job)=>{
@@ -48,7 +49,7 @@ export function createSubscriptionLatency({observe,stream=streamLatency,now=Date
    const status=job?.status==='failed'?'idle':job?.status==='running'?(r?(final(r)?r.status:'retrying'):'pending'):r?.status??last?.status??'idle';
    return {id,status,ms:r?.ms??(job?null:last?.ms??null),attempt:r?.attempt??(job?0:last?.attempt??0),at:r?.at??(job?null:last?.at??null),lastSuccess:prior?.lastSuccess??null,samples:samples.map(s=>({at:s.at,ms:s.ms,status:s.status,attempt:s.attempt}))};
   });
-  return {kind:'https-observatory-progress',catalogRevision:o.catalogRevision,connection:latencyRoute(o),status:job?.status??(record?'complete':'idle'),at:job?.at??record?.at??null,done:job?[...job.rows.values()].filter(final).length:record?o.serverIds.length:0,total:o.serverIds.length,rows};
+  return {kind,catalogRevision:o.catalogRevision,connection:latencyRoute(o),status:job?.status??(record?'complete':'idle'),at:job?.at??record?.at??null,done:job?[...job.rows.values()].filter(final).length:record?o.serverIds.length:0,total:o.serverIds.length,rows};
  }
  function invalidate(s){if(active&&(latencyKey(s?.observed)!==active.key||s.revision!==active.revision||s.lastOperation?.status==='pending'))active.invalid=true;}
  return async function serverPing(mode,authorize=()=>true){

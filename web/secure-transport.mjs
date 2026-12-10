@@ -1,3 +1,4 @@
+import {hostname} from 'node:os';
 import http from 'node:http';
 import {createHash} from 'node:crypto';
 import {readFileSync} from 'node:fs';
@@ -5,6 +6,9 @@ import {createLoginBudget} from './login-budget.mjs';
 import {serveLocalLogin} from './local-owner-login.mjs';
 
 const routes=new Map([
+ ['/api/health',{method:'GET',kind:'api'}],
+ ['/api/web-update',{method:'GET',kind:'api'}],
+ ['/api/cli-update',{method:'GET',kind:'api'}],
  ['/api/maintenance',{method:'GET',kind:'api'}],
  ['/api/control',{method:'GET',kind:'api'}],['/api/session',{method:'GET',kind:'api'}],['/api/diagnostics',{method:'GET',kind:'api'}],['/api/release',{method:'GET',kind:'api'}],['/api/subscription-fixture',{method:'GET',kind:'api'}],
  ['/api/action',{method:'POST',kind:'api'}],['/api/logout',{method:'POST',kind:'api'}],['/api/tunnel-check',{method:'POST',kind:'api'}],['/api/server-ping',{method:'POST',kind:'api'}],['/api/server-ping-status',{method:'POST',kind:'api'}],
@@ -75,7 +79,9 @@ export function createSecureTransport({origin,ownerApi,loginFlow,maxBodyBytes=81
  }
  const assets=new Map();
  if(ownerConsole){
-  const html=readFileSync(new URL('./public/owner.html',import.meta.url),'utf8');
+  const instance=hostname();
+  const label=/^[A-Za-z0-9][A-Za-z0-9.-]{0,62}$/.test(instance)?instance:'Local console';
+  const html=readFileSync(new URL('./public/owner.html',import.meta.url),'utf8').replace('<small>Local console</small>',`<small>${label}</small>`);
   const styleHashes=[...html.matchAll(/<style>([\s\S]*?)<\/style>/g)].map(m=>`'sha256-${createHash('sha256').update(m[1]).digest('base64')}'`);
   const csp=`default-src 'none'; script-src 'self'; style-src ${styleHashes.join(' ')||"'none'"}; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'`;
   const page={text:html,type:'text/html; charset=utf-8',csp};

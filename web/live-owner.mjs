@@ -29,6 +29,7 @@ const membershipOps=['subscription-add','subscription-remove'];
 const membershipCaps=o=>o?.membershipAvailable===true&&typeof o.catalogRevision==='string'&&o.catalogRevision.length===64&&/^[a-f0-9]{64}$/.test(o.catalogRevision)&&
  (o.running?Number.isSafeInteger(o.connectionProfile)&&o.connectionProfile>=1&&typeof o.connectedNode==='string':o.connectionProfile===null&&o.connectedNode===null&&o.connectedLabel===null&&!o.connectionPending)?[...caps,...membershipOps]:[...caps];
 const membershipExpected=({membershipAvailable,...raw})=>raw;
+const availableCaps=o=>{if(!o?.connectionMode)return membershipCaps(o);const out=['health-check'];if(o.selected!==null||o.running)out.push('power');if(o.selected!==null||o.autostart)out.push('autostart');if(o.serverIds.length)out.push('select');if(o.connectionMode==='tun')out.push('config-propose','config-apply');if(!o.running){const membership=membershipCaps(o).includes('subscription-add');if(membership)out.push('subscription-add');if(o.selectedProfile>0){if(membership)out.push('subscription-remove');out.push('subscription-refresh');if(!o.autostart)out.push('subscription-select');}}return out;};
 const validRules=v=>Array.isArray(v)&&v.length<=1024&&new Set(v).size===v.length&&v.every(x=>typeof x==='string'&&x.length>0&&x.length<=253&&!/[\s\x00-\x1f]/.test(x));
 function project(reply){
  const o=reply?.observed;
@@ -36,7 +37,8 @@ function project(reply){
  const result={running:o.running,autostart:o.autostart,healthCheck:o.healthCheck,selected:o.selected,serverIds:[...o.serverIds],exclusions:[...o.exclusions]};
  if(o.serverLabels!==undefined){if(!Array.isArray(o.serverLabels)||o.serverLabels.length!==o.serverIds.length||!o.serverLabels.every(x=>typeof x==='string'&&x.length>0&&x.length<=240&&!/[\x00-\x1f]/.test(x)))throw Error('Invalid labels');result.serverLabels=[...o.serverLabels];}
  if(o.catalogRevision!==undefined){if(typeof o.catalogRevision!=='string'||!/^[a-f0-9]{64}$/.test(o.catalogRevision))throw Error('Invalid catalog revision');result.catalogRevision=o.catalogRevision;}
- if(!Number.isSafeInteger(o.selectedProfile)||o.selectedProfile<1||o.selectedProfile>2000||typeof o.connectionPending!=='boolean'||!(o.connectionProfile===null||Number.isSafeInteger(o.connectionProfile)&&o.connectionProfile>=1&&o.connectionProfile<=2000)||!(o.connectedNode===null||typeof o.connectedNode==='string'&&/^node-[1-9]\d{0,3}$/.test(o.connectedNode))||!(o.connectedLabel===null||typeof o.connectedLabel==='string'&&o.connectedLabel.length>0&&o.connectedLabel.length<=120&&!/[\x00-\x1f]/.test(o.connectedLabel)))throw Error('Invalid profile observation');
+ if(!Number.isSafeInteger(o.selectedProfile)||o.selectedProfile<0||o.selectedProfile>2000||(o.selectedProfile===0&&(!['tun','proxy'].includes(o.connectionMode)||o.running||o.selected!==null||o.serverIds.length!==0))||typeof o.connectionPending!=='boolean'||!(o.connectionProfile===null||Number.isSafeInteger(o.connectionProfile)&&o.connectionProfile>=1&&o.connectionProfile<=2000)||!(o.connectedNode===null||typeof o.connectedNode==='string'&&/^node-[1-9]\d{0,3}$/.test(o.connectedNode))||!(o.connectedLabel===null||typeof o.connectedLabel==='string'&&o.connectedLabel.length>0&&o.connectedLabel.length<=120&&!/[\x00-\x1f]/.test(o.connectedLabel)))throw Error('Invalid profile observation');
+ if(o.connectionMode!==undefined){if(!['tun','proxy'].includes(o.connectionMode))throw Error('Invalid mode');result.connectionMode=o.connectionMode;}
  Object.assign(result,{selectedProfile:o.selectedProfile,connectionProfile:o.connectionProfile,connectedNode:o.connectedNode,connectedLabel:o.connectedLabel,connectionPending:o.connectionPending});
  if(Object.hasOwn(reply,'membershipAvailable')){
   if(typeof reply.membershipAvailable!=='boolean')throw Error('Invalid broker observation');
@@ -55,12 +57,12 @@ export function brokerRequest(request,authorize=()=>true,socketPath){if(typeof s
 });}
 export function createLiveOwnerController(request=brokerRequest){
  let state={schema:1,revision:0,observed:null,lastKnownGood:null,proposal:null,lastOperation:null,readOnly:false,capabilities:[...caps]},tail=Promise.resolve();
- const snapshot=()=>{const copy=structuredClone(state),o=copy.observed;copy.capabilities=membershipCaps(o);if(o)delete o.membershipAvailable;if(o){const inventory={servers:o.serverIds.map((id,i)=>{const label=o.serverLabels?.[i]??id;const m=/^(.*) · ([a-z0-9-]{1,40})$/.exec(label),name=m?.[1]??label;return {id,selector:i+1,name:name.trim()&&name.length<=120&&!/[<>]|:\/\/|[\p{Cf}\p{Cc}]/u.test(name)?name:id,protocol:m?m[2]:'unknown',supported:!!m};})};copy.serverRows=projectServerRows(inventory).map(r=>({...r,supported:null,latency:r.protocol==='unknown'?{kind:null,ms:null,at:null,status:'unknown',endToEndVerified:false}:r.latency}));}return copy;};const queue=fn=>{const result=tail.then(fn);tail=result.catch(()=>{});return result;};
+ const snapshot=()=>{const copy=structuredClone(state),o=copy.observed;copy.capabilities=availableCaps(o);if(o)delete o.membershipAvailable;if(o){const inventory={servers:o.serverIds.map((id,i)=>{const label=o.serverLabels?.[i]??id;const m=/^(.*) · ([a-z0-9-]{1,40})$/.exec(label),name=m?.[1]??label;return {id,selector:i+1,name:name.trim()&&name.length<=120&&!/[<>]|:\/\/|[\p{Cf}\p{Cc}]/u.test(name)?name:id,protocol:m?m[2]:'unknown',supported:!!m};})};copy.serverRows=projectServerRows(inventory).map(r=>({...r,supported:null,latency:r.protocol==='unknown'?{kind:null,ms:null,at:null,status:'unknown',endToEndVerified:false}:r.latency}));}return copy;};const queue=fn=>{const result=tail.then(fn);tail=result.catch(()=>{});return result;};
  async function read(){try{return project(await request({op:'read'}));}catch{return null;}}
  function update(o){if(!same(o,state.observed)){state={...state,observed:o,proposal:null,revision:state.revision+1};}}
  return Object.freeze({snapshot,refresh:()=>state.lastOperation?.status==='pending'?Promise.resolve(snapshot()):queue(async()=>{if(state.lastOperation?.status!=='pending')update(await read());return snapshot();}),execute:(action,rev,authorize=()=>true)=>queue(async()=>{
   if(rev!==state.revision)throw Error('Stale revision');
-  if(!action||Object.keys(action).length!==2||!membershipCaps(state.observed).includes(action.type)||!state.observed||state.lastOperation?.status==='pending')throw Error('Operation rejected');
+  if(!action||Object.keys(action).length!==2||!availableCaps(state.observed).includes(action.type)||!state.observed||state.lastOperation?.status==='pending')throw Error('Operation rejected');
   const before=await read();if(!same(before,state.observed)){update(before);throw Error('Observation changed; reload revision');}
   if(authorize()!==true)throw Error('Operation rejected');
   const type=action.type,revision=state.revision+1;
@@ -72,7 +74,7 @@ export function createLiveOwnerController(request=brokerRequest){
     const reply=await request({op:type,value,expected:membershipExpected(before)},authorize),result=project(reply),ticket=reply.membershipTicket;
     const shift=n=>value.number!==undefined&&n!==null&&n>value.number?n-1:n;
     if(reply.ok===true&&typeof ticket==='string'&&ticket.length===64&&!/[^a-f0-9]/.test(ticket)&&ticket!==before.catalogRevision&&
-       same(result,{...before,catalogRevision:ticket,selectedProfile:shift(before.selectedProfile),connectionProfile:shift(before.connectionProfile)}))confirmed=result;
+       same(result,{...before,catalogRevision:ticket,selectedProfile:before.connectionMode&&type==='subscription-add'&&before.selectedProfile===0?1:shift(before.selectedProfile),connectionProfile:shift(before.connectionProfile)}))confirmed=result;
    }catch{/* Uncertain completion. Only a fresh explicit action may dispatch again. */}
    state={...state,observed:confirmed,lastOperation:{revision,type,desired,status:confirmed?'succeeded':'unknown'}};
    return snapshot();
@@ -92,7 +94,7 @@ export function createLiveOwnerController(request=brokerRequest){
   state={...state,revision,observed:['subscription-refresh','subscription-select'].includes(type)?before:null,proposal:null,lastOperation:{revision,type,status:'pending',desired}};
   const complete=async()=>{
    let result=null;try{result=project(await request({op:type,expected:membershipExpected(before),value},authorize));}catch{}
-   const comparable=o=>{if(!o)return null;const {connectionProfile,connectedNode,connectedLabel,connectionPending,...rest}=o;return rest;};
+   const comparable=o=>{if(!o)return null;const {connectionProfile,connectedNode,connectedLabel,connectionPending,membershipAvailable,...rest}=o;if(o.connectionMode&&['select','health-check','config-apply'].includes(type))delete rest.catalogRevision;return rest;};
    const success=['subscription-refresh','subscription-select'].includes(type)?result!==null&&result.running===before.running&&result.catalogRevision!==before.catalogRevision&&(type!=='subscription-select'||result.selectedProfile===value.number):same(comparable(result),comparable({...before,[key]:value}))&&(type!=='select'||!result.connectionPending);
    state={...state,observed:result,lastKnownGood:success?{exclusions:result.exclusions}:state.lastKnownGood,lastOperation:{...state.lastOperation,status:!result?'unknown':success?'succeeded':'failed'}};
    return snapshot();
