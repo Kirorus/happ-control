@@ -29,7 +29,7 @@ const membershipOps=['subscription-add','subscription-remove'];
 const membershipCaps=o=>o?.membershipAvailable===true&&typeof o.catalogRevision==='string'&&o.catalogRevision.length===64&&/^[a-f0-9]{64}$/.test(o.catalogRevision)&&
  (o.running?Number.isSafeInteger(o.connectionProfile)&&o.connectionProfile>=1&&typeof o.connectedNode==='string':o.connectionProfile===null&&o.connectedNode===null&&o.connectedLabel===null&&!o.connectionPending)?[...caps,...membershipOps]:[...caps];
 const membershipExpected=({membershipAvailable,...raw})=>raw;
-const availableCaps=o=>{if(!o?.connectionMode)return membershipCaps(o);const out=['health-check'];if(o.selected!==null||o.running)out.push('power');if(o.selected!==null||o.autostart)out.push('autostart');if(o.serverIds.length)out.push('select');if(o.connectionMode==='tun')out.push('config-propose','config-apply');if(!o.running){const membership=membershipCaps(o).includes('subscription-add');if(membership)out.push('subscription-add');if(o.selectedProfile>0){if(membership)out.push('subscription-remove');out.push('subscription-refresh');if(!o.autostart)out.push('subscription-select');}}return out;};
+const availableCaps=o=>{if(!o?.connectionMode)return membershipCaps(o);if(o.pendingApply===true)return ['power',...(o.autostart?['autostart']:[]),...(o.running?['subscription-refresh']:[])];const out=['health-check'];if(o.selected!==null||o.running)out.push('power');if(o.selected!==null||o.autostart)out.push('autostart');if(o.serverIds.length)out.push('select');if(o.connectionMode==='tun')out.push('config-propose','config-apply');if(o.running&&o.pendingApply===false&&o.selectedProfile>0)out.push('subscription-refresh');if(!o.running){const membership=membershipCaps(o).includes('subscription-add');if(membership)out.push('subscription-add');if(o.selectedProfile>0){if(membership)out.push('subscription-remove');out.push('subscription-refresh');if(!o.autostart)out.push('subscription-select');}}return out;};
 const validRules=v=>Array.isArray(v)&&v.length<=1024&&new Set(v).size===v.length&&v.every(x=>typeof x==='string'&&x.length>0&&x.length<=253&&!/[\s\x00-\x1f]/.test(x));
 function project(reply){
  const o=reply?.observed;
@@ -40,6 +40,7 @@ function project(reply){
  if(!Number.isSafeInteger(o.selectedProfile)||o.selectedProfile<0||o.selectedProfile>2000||(o.selectedProfile===0&&(!['tun','proxy'].includes(o.connectionMode)||o.running||o.selected!==null||o.serverIds.length!==0))||typeof o.connectionPending!=='boolean'||!(o.connectionProfile===null||Number.isSafeInteger(o.connectionProfile)&&o.connectionProfile>=1&&o.connectionProfile<=2000)||!(o.connectedNode===null||typeof o.connectedNode==='string'&&/^node-[1-9]\d{0,3}$/.test(o.connectedNode))||!(o.connectedLabel===null||typeof o.connectedLabel==='string'&&o.connectedLabel.length>0&&o.connectedLabel.length<=120&&!/[\x00-\x1f]/.test(o.connectedLabel)))throw Error('Invalid profile observation');
  if(o.connectionMode!==undefined){if(!['tun','proxy'].includes(o.connectionMode))throw Error('Invalid mode');result.connectionMode=o.connectionMode;}
  Object.assign(result,{selectedProfile:o.selectedProfile,connectionProfile:o.connectionProfile,connectedNode:o.connectedNode,connectedLabel:o.connectedLabel,connectionPending:o.connectionPending});
+ if(Object.hasOwn(o,'pendingApply')){if(!o.connectionMode||typeof o.pendingApply!=='boolean'||o.connectionPending||(o.pendingApply&&o.selected===null)||(o.running?(o.connectionProfile!==o.selectedProfile||o.connectedNode===null||o.connectedLabel===null||(!o.pendingApply&&o.connectedNode!==o.selected)):(o.connectionProfile!==null||o.connectedNode!==null||o.connectedLabel!==null)))throw Error('Invalid staged catalog observation');result.pendingApply=o.pendingApply;}
  if(Object.hasOwn(reply,'membershipAvailable')){
   if(typeof reply.membershipAvailable!=='boolean')throw Error('Invalid broker observation');
   result.membershipAvailable=reply.membershipAvailable;
@@ -88,14 +89,19 @@ export function createLiveOwnerController(request=brokerRequest){
   else if(type==='config-apply'){if(!state.proposal||action.proposalRevision!==state.proposal.revision)throw Error('Stale revision');desired=structuredClone(state.proposal.config);value=desired.exclusions;}
   else if(['subscription-refresh','subscription-select'].includes(type)){
    if(!value||Object.keys(value).length!==2||!Number.isSafeInteger(value.number)||value.number<1||value.number>2000||typeof value.ticket!=='string'||!/^[a-f0-9]{64}$/.test(value.ticket))throw Error('Operation rejected');
+   if(before.connectionMode&&value.ticket!==before.catalogRevision)throw Error('Stale revision');
    desired=String(value.number);
   }else if(typeof value!=='boolean')throw Error('Operation rejected');
   const key={autostart:'autostart',power:'running',select:'selected','health-check':'healthCheck','config-apply':'exclusions'}[type];
   state={...state,revision,observed:['subscription-refresh','subscription-select'].includes(type)?before:null,proposal:null,lastOperation:{revision,type,status:'pending',desired}};
   const complete=async()=>{
    let result=null;try{result=project(await request({op:type,expected:membershipExpected(before),value},authorize));}catch{}
-   const comparable=o=>{if(!o)return null;const {connectionProfile,connectedNode,connectedLabel,connectionPending,membershipAvailable,...rest}=o;if(o.connectionMode&&['select','health-check','config-apply'].includes(type))delete rest.catalogRevision;return rest;};
-   const success=['subscription-refresh','subscription-select'].includes(type)?result!==null&&result.running===before.running&&result.catalogRevision!==before.catalogRevision&&(type!=='subscription-select'||result.selectedProfile===value.number):same(comparable(result),comparable({...before,[key]:value}))&&(type!=='select'||!result.connectionPending);
+   const comparable=o=>{if(!o)return null;const {connectionProfile,connectedNode,connectedLabel,connectionPending,membershipAvailable,...rest}=o;if(o.connectionMode&&['power','select','health-check','config-apply'].includes(type))delete rest.catalogRevision;if(o.connectionMode&&type==='power')delete rest.pendingApply;return rest;};
+   const stagedRefresh=type==='subscription-refresh'&&before.connectionMode&&before.pendingApply!==undefined;
+   const stagedPower=type==='power'&&before.connectionMode&&before.pendingApply!==undefined;
+   const verifiedStage=!stagedRefresh||(result?.pendingApply===before.running&&['connectionProfile','connectedNode','connectedLabel','connectionPending'].every(k=>result[k]===before[k]));
+   const verifiedPower=!stagedPower||(result?.pendingApply===(value&&!before.running?false:before.pendingApply)&&(!value||result.connectedNode===result.selected||before.running)&&(!value?result.connectedNode===null:true));
+   const success=verifiedStage&&verifiedPower&&(['subscription-refresh','subscription-select'].includes(type)?result!==null&&result.running===before.running&&result.catalogRevision!==before.catalogRevision&&(type!=='subscription-select'||result.selectedProfile===value.number):same(comparable(result),comparable({...before,[key]:value}))&&(type!=='select'||!result.connectionPending));
    state={...state,observed:result,lastKnownGood:success?{exclusions:result.exclusions}:state.lastKnownGood,lastOperation:{...state.lastOperation,status:!result?'unknown':success?'succeeded':'failed'}};
    return snapshot();
   };

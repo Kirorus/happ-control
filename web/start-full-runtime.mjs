@@ -78,7 +78,7 @@ export async function startFullRuntime({settingsPath,runtimeRoot,identityFetch,m
   }catch{return null;}finally{await f?.close();}
  }
  const diagnostics=async()=>{
-  if(managedSocket!==undefined){try{const result=await request({op:'diagnostics'});return result.diagnostics;}catch{/* no verified managed state */}}
+  if(managedSocket!==undefined){try{const result=await request({op:'diagnostics'});return result.diagnostics;}catch{throw Error('Managed diagnostics unavailable');}}
   const {observed}=await controller.refresh();
   return {mode:'read-only',sampledAt:new Date().toISOString(),happ:{running:observed?.running,autostart:observed?.autostart},subscriptions:await subscriptionSummary(),connectionMode:observeInstanceMode(cliReleaseCatalog)};
  };
@@ -91,7 +91,7 @@ export async function startFullRuntime({settingsPath,runtimeRoot,identityFetch,m
  const cliUpdates=webUpdateCatalog===undefined||cliReleaseCatalog===undefined?undefined:createCliUpdateSelection({runtimeRoot,catalogDirectory:cliReleaseCatalog,webCatalogDirectory:webUpdateCatalog});
  const tunnelCheck=managedSocket===undefined?undefined:createTunnelCheck({observe:async()=>{
   const observed=(await controller.refresh()).observed;if(observed?.connectionMode!=='tun'||!observed.running)return null;
-  const d=await diagnostics();return {running:observed.running,selected:observed.selected,route:d.connectionMode?.applied?.mode==='tun'?d.routes?.internet?.dev:null};
+  const d=await diagnostics();return {running:observed.running,selected:observed.connectedNode,route:d.connectionMode?.applied?.mode==='tun'?d.routes?.internet?.dev:null};
  }});
  const services={controller,modeSettings:managedSocket===undefined?undefined:request,serverPing,routingLibrary,diagnostics,maintenanceObserve,maintenanceDownloads,webUpdates,cliUpdates,tunnelCheck};
  let server;
