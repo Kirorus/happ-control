@@ -75,7 +75,7 @@ main{display:flex;min-height:0;flex:1}.wrap{flex:1;min-width:0;overflow-y:auto;o
  <div class="primary-content desk-home"><div class="desk-channel">
   <article class="channel" aria-labelledby="power-state">
    <div class="channel-head"><span><i aria-hidden="true"></i>Клиент VPN</span><button type="button" id="power" disabled>Включить</button></div>
-   <h2 id="power-state">Неизвестно</h2>
+   <h2 id="power-state" aria-live="polite" aria-describedby="observation-help">Неизвестно</h2>
    <svg class="channel-trace" viewBox="0 0 280 74" preserveAspectRatio="none" aria-hidden="true"><g fill="none" stroke="currentColor"><path class="wire-grid" d="M1 16h278M1 37h278M1 58h278M38 4v66M94 4v66m46-66v66m46-66v66m56-66v66"/><path class="wire-echo" d="M4 58h67q5 0 9-4l26-25q4-4 9-4h40q5 0 9 4l10 9q4 4 9 4h93M4 65h72q5 0 9-4l26-25q4-4 9-4h30q5 0 9 4l10 9q4 4 9 4h98"/><path class="wire" d="M4 51h62q5 0 9-4l26-25q4-4 9-4h50q5 0 9 4l10 9q4 4 9 4h88"/></g><g class="wire-ends"><circle cx="4" cy="51" r="3"/><circle cx="276" cy="35" r="3"/></g></svg>
    <div class="endpoint"><small id="endpoint-caption">Сервер</small><strong id="active-node">Неизвестно</strong><span id="connection-profile">—</span></div>
    <span id="observation" class="badge">Нет данных</span><p id="observation-help" hidden></p>

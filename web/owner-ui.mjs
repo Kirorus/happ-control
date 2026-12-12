@@ -11,6 +11,19 @@ const statuses = new Set(['pending','unknown','failed','succeeded','proposed']);
 const revision = n => Number.isSafeInteger(n)&&n>=0;
 const strings = v => Array.isArray(v)&&v.every(x=>typeof x==='string');
 const config = v => v&&strings(v.exclusions);
+const connectionIssues=new Map([
+ ['external',['Вручную','Обнаружен ручной запуск или сторонний туннель. Панель им не управляет. Только чтение.']],
+ ['network-pending',['Сбой сети','При последнем запуске сеть ещё не была готова. Проверь сеть и повтори запуск.']],
+ ['policy-busy',['Конфликт','При запуске правила маршрутизации были заняты. Проверь маршруты.']],
+ ['recovery',['Сбой','Требуется восстановление. До проверки состояния доступно только чтение.']],
+ ['launch-failed',['Ошибка','Последний запуск не удался. Проверь диагностику перед повтором.']]
+]);
+function connectionStatus(o){
+ if(o?.connectionIssue)return connectionIssues.get(o.connectionIssue);
+ if(o?.retryPending)return ['Повтор','Ожидание автоматического повтора подключения.'];
+ if(o?.running)return ['Запущен',''];
+ return [o?.running===false?'Выключено':'Неизвестно',''];
+}
 const observation = v => v&&['running','autostart','healthCheck'].every(k=>typeof v[k]==='boolean')&&strings(v.serverIds)&&strings(v.exclusions)&&(v.selected===null||v.serverIds.includes(v.selected));
 function safeMembershipTitle(s) {
   return typeof s === 'string' && s === s.trim() && s.length <= 80 && /[\p{L}\p{N}]/u.test(s) &&
@@ -18,6 +31,9 @@ function safeMembershipTitle(s) {
 }
 function checkedSnapshot(v){
  const op=v?.lastOperation;
+ const o=v?.observed;
+ if(o&&Object.hasOwn(o,'connectionIssue')&&(!connectionIssues.has(o.connectionIssue)||o.running!==false||Object.hasOwn(o,'retryPending')||
+    (['external','recovery'].includes(o.connectionIssue)&&(v.readOnly!==true||!Array.isArray(v.capabilities)||v.capabilities.length))))throw Error('Некорректное состояние подключения.');
  if(v?.schema!==1||!revision(v.revision)||!(v.observed===null||observation(v.observed))||!(v.lastKnownGood===null||config(v.lastKnownGood))||!(v.proposal===null||(config(v.proposal?.config)&&v.proposal.revision===v.revision))||!(op===null||(op&&revision(op.revision)&&op.revision<=v.revision&&types.has(op.type)&&statuses.has(op.status)&&Object.hasOwn(op,'desired'))))throw new Error('Некорректный ответ контроллера.');
  if(op&&!(op.type==='subscription-add'?op.desired==='add':op.type==='subscription-remove'?typeof op.desired==='string'&&/^[1-9]\d{0,3}$/.test(op.desired)&&Number(op.desired)<=2000:(op.type==='select'||op.type==='subscription-refresh'||op.type==='subscription-select')?typeof op.desired==='string':op.type==='power'||op.type==='autostart'||op.type==='health-check'?typeof op.desired==='boolean':config(op.desired)))throw new Error('Некорректный результат операции.');
  return v;
@@ -140,15 +156,15 @@ function mountRoutingLibrary(doc,client,{notice,canEdit,openDraft,canLoad=()=>tr
  function remove(g){if(!window.confirm(`Удалить группу «${g.title}»? Действующие правила не изменятся.`))return;void operation(()=>client.routingLibrary({type:'routing-library-remove',ticket:state.library.ticket,id:g.id}),'Группа удалена.');}
  function renderGroups(){
   for(const tab of tabs)tab.setAttribute('aria-pressed',String(tab.dataset.routingFilter===filter.value));
-  const key=JSON.stringify([state.library?.ticket,search.value,filter.value,state.busy,[...state.selected]]);if(state.renderKey===key)return;state.renderKey=key;
-  if(!state.library){list.replaceChildren(make('p','Загрузка групп…','mini-note'));return;}
+  const key=JSON.stringify([state.library?.ticket,search.value,filter.value,state.busy,canLoad(),[...state.selected]]);if(state.renderKey===key)return;state.renderKey=key;
+  if(!state.library){list.replaceChildren(make('p',client.snapshot?.readOnly?'Только чтение':'Загрузка групп…','mini-note'));return;}
   const c=state.library.catalog,custom=state.library.custom.map(g=>({...g,category:'Мои группы',mode:'direct',unsupported:0})),upstream=(c?.groups??[]).map((g,i)=>({...GROUPS[i],...g}));
   const query=search.value.trim().toLowerCase(),f=filter.value;const groups=[...custom,...upstream].filter(g=>(f==='all'||f==='selected'&&state.selected.has(g.id)||f==='custom'&&g.id.startsWith('local-')||f==='direct'&&g.mode==='direct'&&(g.rules.length||state.selected.has(g.id)))&&(!query||`${g.title} ${g.id} ${g.category}`.toLowerCase().includes(query)||g.rules.some(r=>r.includes(query))));
   const sections=new Map();
   for(const g of groups){
    const category=g.mode==='direct'?g.category:g.mode==='proxy'?'Через VPN · справочно':'Блокировка · справочно';
    if(!sections.has(category)){const section=make('section','','routing-category');section.append(make('h3',category));sections.set(category,section);}
-   const row=make('article','','routing-group'),top=make('div','','routing-group-top'),label=make('label','','routing-check'),box=doc.createElement('input');row.dataset.group=g.id;box.type='checkbox';box.checked=state.selected.has(g.id);const available=g.mode==='direct'&&(g.rules.length>0||box.checked);row.dataset.available=String(available);box.disabled=state.busy||!available;
+   const row=make('article','','routing-group'),top=make('div','','routing-group-top'),label=make('label','','routing-check'),box=doc.createElement('input');row.dataset.group=g.id;box.type='checkbox';box.checked=state.selected.has(g.id);const available=g.mode==='direct'&&(g.rules.length>0||box.checked);row.dataset.available=String(available);box.disabled=state.busy||!canLoad()||!available;
    box.addEventListener('change',()=>{if(box.checked)state.selected.add(g.id);else state.selected.delete(g.id);state.dirty=true;summary();if(filter.value==='selected')renderGroups();});
    label.append(box,make('strong',g.title));top.append(label,make('span',String(g.rules.length),'routing-meta'));
    const body=make('div','','routing-group-body'),toggle=buttons('Состав ›',()=>{body.hidden=!body.hidden;toggle.setAttribute('aria-expanded',String(!body.hidden));toggle.textContent=body.hidden?'Состав ›':'Свернуть ⌃';if(body.hidden)state.expanded.delete(g.id);else state.expanded.add(g.id);},'routing-group-toggle');
@@ -164,7 +180,8 @@ function mountRoutingLibrary(doc,client,{notice,canEdit,openDraft,canLoad=()=>tr
  function setFilter(value){filter.value=value;list.scrollTop=0;renderGroups();}
  function sync(){const session=Boolean(client.sessionExpiresAt);if(!session){state.library=null;state.loaded=false;state.initialized=false;state.renderKey=null;state.baseline=null;state.pendingTarget=null;state.selected.clear();state.expanded.clear();manual.value='';list.replaceChildren();form.hidden=true;$('routing-source-review').hidden=true;$('routing-source-review-rules').replaceChildren();$('routing-custom-title').value='';$('routing-custom-rules').value='';message('');warning('');root.hidden=true;return;}root.hidden=false;initialize();
   const c=state.library?.catalog;$('routing-source-meta').textContent=c?`${c.groups.length} групп · ${new Date(c.updatedAt).toLocaleString('ru-RU')} · ${c.revision.slice(0,8)}`:'Каталог не загружен';
-  $('routing-refresh-library').disabled=state.busy||!canLoad();$('routing-reload-library').disabled=state.busy||!canLoad();$('routing-add-custom').disabled=state.busy||!state.library||!canLoad();$('routing-reset-draft').disabled=state.busy||!observed();$('routing-custom-save').disabled=state.busy||!canLoad();manual.disabled=state.busy;renderGroups();summary();
+  $('routing-refresh-library').disabled=state.busy||!canLoad();$('routing-reload-library').disabled=state.busy||!canLoad();$('routing-add-custom').disabled=state.busy||!state.library||!canLoad();$('routing-reset-draft').disabled=state.busy||!canLoad()||!observed();$('routing-custom-save').disabled=state.busy||!canLoad();manual.disabled=state.busy||!canLoad();renderGroups();summary();
+  if(!canLoad())$('routing-accept-recomposition').disabled=true;
   if(!state.loaded&&!state.busy&&canLoad()&&doc.defaultView?.location.hash==='#routing'){state.loaded=true;void operation(()=>client.routingLibrary(),'',true);}
  }
  $('routing-reload-library').addEventListener('click',()=>{if(state.dirty&&!window.confirm('Заменить текущий черновик сохранённым?'))return;void operation(()=>client.routingLibrary(),'',true);});
@@ -183,18 +200,41 @@ return {checkedLibrary,mountRoutingLibrary};
 })();
 
 export function createOwnerClient(fetcher=globalThis.fetch.bind(globalThis),now=Date.now){
- let session=null,state=null,busy=false;
- const clear=()=>{state=null;session=null;};
+ let session=null,state=null,busy=false,refreshing=null;
+ const reads=new Map();
+ const clear=()=>{state=null;session=null;reads.clear();};
  const expire=()=>{if(session&&now()>=session.expiresAt)clear();};
  async function request(path,method='GET',body){
-  const headers={};
+  const headers={},owner=session;
   if(method==='POST'){
+   if(path!==API.logout&&(!state||state.readOnly===true||state.lastOperation?.status==='pending'))throw Error('Действия недоступны. Обнови снимок.');
+   if(path===API.logout||path===API.action&&(types.has(body?.action?.type)||body?.action?.type==='mode-select'))reads.clear();
+   if(['maintenance-stage','web-update-select','cli-update-select'].includes(body?.action?.type)){
+    for(const key of ['/api/maintenance','/api/web-update','/api/cli-update'])reads.delete(key);
+   }
    headers['x-csrf-token']=session.csrfToken;
    if(body!==undefined)headers['content-type']='application/json';
   }
   const res=await fetcher(path,{method,headers,credentials:'same-origin',cache:'no-store',redirect:'error',...(body===undefined?{}:{body:JSON.stringify(body)})});
+  if(owner!==session)throw Error('Сеанс изменился.');
   if(!res.ok&&!(path===API.action&&res.status===422))throw requestError(res.status);
-  return {status:res.status,data:await res.json()};
+  const data=await res.json();
+  if(owner!==session)throw Error('Сеанс изменился.');
+  return {status:res.status,data};
+ }
+ // Section reads neither reserve the writer nor survive a new observation.
+ async function section(path,validate,method='GET'){
+  requireSession();
+  if(busy)throw Error('Дождись ответа.');
+  if(reads.has(path))return reads.get(path);
+  const owner=session,basis=state;
+  const result=request(path,method).then(({data,status})=>{
+   requireSession();
+   if(owner!==session||basis!==state||reads.get(path)!==result)throw Error('Снимок изменился.');
+   return validate(data,status);
+  }).catch(e=>{if(owner===session&&(e.status===401||e.status===403))clear();throw e;})
+    .finally(()=>{if(reads.get(path)===result)reads.delete(path);});
+  reads.set(path,result);return result;
  }
  async function exclusive(fn){
   if(busy)throw new Error('Дождись ответа.');
@@ -205,15 +245,21 @@ export function createOwnerClient(fetcher=globalThis.fetch.bind(globalThis),now=
  function handleFailure(error){state=null;if(error.status===401||error.status===403)clear();throw error;}
  return Object.freeze({
   get snapshot(){expire();return state;},get sessionExpiresAt(){expire();return session?.expiresAt??null;},
-  async refresh(){return exclusive(async()=>{
+  async refresh(){
+   if(refreshing)return refreshing;
+   refreshing=exclusive(async()=>{
+   const prior=session;
    clear();
    try{
     const {data}=await request(API.session);
     if(typeof data?.csrfToken!=='string'||!data.csrfToken||!Number.isSafeInteger(data.expiresAt)||data.expiresAt<=now())throw requestError(401);
+    if(prior&&prior.csrfToken!==data.csrfToken)throw requestError(401);
     session={csrfToken:data.csrfToken,expiresAt:data.expiresAt};
     const result=checkedSnapshot((await request(API.control)).data);requireSession();state=result;return state;
    }catch(e){return handleFailure(e);}
-  });},
+   }).finally(()=>{refreshing=null;});
+   return refreshing;
+  },
   async act(action,expectedRevision){return exclusive(async()=>{
    requireSession();
    if(state?.readOnly===true)throw new Error('Режим только чтения.');
@@ -245,18 +291,22 @@ export function createOwnerClient(fetcher=globalThis.fetch.bind(globalThis),now=
    try{const {data,status}=await request(API.action,'POST',{revision:state.revision,action});requireSession();if(status!==200)throw Error('Mode settings unavailable');return contract.result(data,req);}
    catch(e){if(e.status===401||e.status===403)clear();else if(req.op==='mode-select')state=null;throw e;}
   });},
-  async diagnostics(){return exclusive(async()=>{
-   requireSession();
-   try{const {data}=await request(API.diagnostics);requireSession();if(data?.mode!=='read-only'||!Number.isFinite(Date.parse(data.sampledAt)))throw Error('Invalid diagnostics');return data;}
-   catch(e){if(e.status===401||e.status===403)clear();throw e;}
-  });},
+  diagnostics:()=>section(API.diagnostics,data=>{
+   if(data?.mode!=='read-only'||!Number.isFinite(Date.parse(data.sampledAt)))throw Error('Invalid diagnostics');return data;
+  }),
   async stageMaintenance(channel,version){return exclusive(async()=>{requireSession();try{const {data,status}=await request(API.action,'POST',{revision:0,action:{type:'maintenance-stage',channel,version}});requireSession();if(status!==200)throw Error('Invalid stage response');checkedStageReceipt(data,channel,version);return data;}catch(e){if(e.status===401||e.status===403)clear();throw e;}});},
-  async webUpdate(action,from){return exclusive(async()=>{requireSession();try{const {data,status}=action===undefined?await request('/api/web-update'):await request(API.action,'POST',{revision:0,action});requireSession();if(status!==(action===undefined?200:202))throw Error('Invalid web update response');return action===undefined?checkedWebUpdateStatus(data):checkedWebUpdateReceipt(data,action,from);}catch(e){if(e.status===401||e.status===403)clear();throw e;}});},
-  async cliUpdate(action){return exclusive(async()=>{requireSession();try{const {data,status}=action===undefined?await request('/api/cli-update'):await request(API.action,'POST',{revision:0,action});requireSession();if(status!==(action===undefined?200:202))throw Error('Update response rejected');return action===undefined?checkedCliUpdateStatus(data):checkedCliUpdateReceipt(data,action);}catch(e){if(e.status===401||e.status===403)clear();throw e;}});},
-  async maintenance(){return exclusive(async()=>{requireSession();try{const {data}=await request('/api/maintenance');requireSession();maintenanceLabels(data);checkedMaintenanceDownloads(data.downloads);return data;}catch(e){if(e.status===401||e.status===403)clear();throw e;}});},
-  async release(){return exclusive(async()=>{
-   requireSession();try{const {data}=await request(API.release);requireSession();if(!/^v\d+\.\d+\.\d+$/.test(data?.installed)||!/^v\d+\.\d+\.\d+$/.test(data?.version)||!['up-to-date','update-available','installed-newer'].includes(data?.status)||data.applied!==false)throw Error('Некорректный ответ проверки версии.');return data;}catch(e){if(e.status===401||e.status===403)clear();throw e;}
-  });},
+  async webUpdate(action,from){
+   if(action===undefined)return section('/api/web-update',(data,status)=>{if(status!==200)throw Error('Invalid web update response');return checkedWebUpdateStatus(data);});
+   return exclusive(async()=>{requireSession();try{const {data,status}=await request(API.action,'POST',{revision:0,action});requireSession();if(status!==202)throw Error('Invalid web update response');return checkedWebUpdateReceipt(data,action,from);}catch(e){if(e.status===401||e.status===403)clear();throw e;}});
+  },
+  async cliUpdate(action){
+   if(action===undefined)return section('/api/cli-update',(data,status)=>{if(status!==200)throw Error('Update response rejected');return checkedCliUpdateStatus(data);});
+   return exclusive(async()=>{requireSession();try{const {data,status}=await request(API.action,'POST',{revision:0,action});requireSession();if(status!==202)throw Error('Update response rejected');return checkedCliUpdateReceipt(data,action);}catch(e){if(e.status===401||e.status===403)clear();throw e;}});
+  },
+  maintenance:()=>section('/api/maintenance',data=>{maintenanceLabels(data);checkedMaintenanceDownloads(data.downloads);return data;}),
+  release:()=>section(API.release,data=>{
+   if(!/^v\d+\.\d+\.\d+$/.test(data?.installed)||!/^v\d+\.\d+\.\d+$/.test(data?.version)||!['up-to-date','update-available','installed-newer'].includes(data?.status)||data.applied!==false)throw Error('Некорректный ответ проверки версии.');return data;
+  }),
   async prepareRelease(version){return exclusive(async()=>{
    requireSession();if(!state||state.readOnly===true||!/^v\d+\.\d+\.\d+$/.test(version))throw Error('Нет подтверждённой версии.');
    try{const {data,status}=await request(API.action,'POST',{revision:state.revision,action:{type:'release-prepare',version}});requireSession();if(status!==200||data?.version!==version||data.integrityVerified!==true||data.authenticityVerified!==false||data.applied!==false||!/^[a-f0-9]{64}$/.test(data.sha256)||!/^[a-f0-9]{64}$/.test(data.binarySha256))throw Error('Некорректная проверка релиза.');return data;}catch(e){if(e.status===401||e.status===403)clear();throw e;}
@@ -266,7 +316,12 @@ export function createOwnerClient(fetcher=globalThis.fetch.bind(globalThis),now=
    requireSession();const o=state?.observed,key=latencyKey(o);if(!key)throw Error('Catalog unavailable');
    try{const {data}=await request(mode==='start'?API.serverPing:API.serverPingStatus,'POST');requireSession();if(latencyKey(state?.observed)!==key)throw Error('Catalog changed');return checkedLatencyView(data,o);}catch(e){if(e.status===401||e.status===403)clear();throw e;}
   },
-  async tunnelCheck(){return exclusive(async()=>{requireSession();try{const {data}=await request(API.tunnelCheck,'POST');requireSession();if(data?.kind!=='https-204'||!['measured','unknown','unavailable'].includes(data.status)||!Number.isSafeInteger(data.at)||(data.status==='measured'?(!Number.isSafeInteger(data.ms)||data.ms<0||typeof data.selected!=='string'):data.ms!==null))throw Error('Invalid measurement');return data;}catch(e){if(e.status===401||e.status===403)clear();throw e;}});},
+  tunnelCheck:()=>section(API.tunnelCheck,data=>{
+   const o=state?.observed;
+   if(data?.kind!=='https-204'||!['measured','unknown','unavailable'].includes(data.status)||!Number.isSafeInteger(data.at)||
+      (data.status==='measured'?(!o?.running||!Number.isSafeInteger(data.ms)||data.ms<0||typeof data.selected!=='string'||data.selected!==(o.connectedNode??o.selected)):data.ms!==null))throw Error('Invalid measurement');
+   return data;
+  },'POST'),
   async logout(){return exclusive(async()=>{
    requireSession();
    try{const {data}=await request(API.logout,'POST');if(data?.ok!==true)throw new Error('Выход не подтверждён.');clear();}
@@ -317,7 +372,7 @@ const formatTime=ms=>new Date(ms).toLocaleTimeString('ru-RU',{hour:'2-digit',min
 
 export function mountOwnerUi(doc,client=createOwnerClient()){
  const $=id=>doc.getElementById(id), text=(id,v)=>{$(id).textContent=v;};
- let routingUi=null,draftBasis=null;
+ let routingUi=null,draftBasis=null,tunnelRevision=null,tunnelBasis=null,diagnosticBasis=null,maintenanceBasis=null;
  let busy=false,confirmation=null,loadedAt=null,sessionWasActive=false,diagnostic=null,reviewVersion=null,fixtureState=null,tunnelHistory=[],pingResult=null,pingRoute=null,pingLoading=false,pingLoadedKey=null;
  const diagnosticIds=['diagnostics-happ','diagnostics-autostart','diagnostics-tailnet','diagnostics-exit','diagnostics-warnings','diagnostics-internet','diagnostics-lan','diagnostics-route'];
  const dialog=$('confirm-dialog');
@@ -506,9 +561,7 @@ export function mountOwnerUi(doc,client=createOwnerClient()){
   webUpdateReport=report;const target=$('web-update-target'),prior=target.value,choices=compactApprovedUpdates(report,maintenanceReport?.control?.installed);const placeholder=make('option','Выберите версию');placeholder.value='';target.replaceChildren(placeholder,...choices.map(r=>{const n=make('option',r.id);n.value=r.id;return n;}));target.value=choices.some(r=>r.id===prior)?prior:(choices[0]?.id??'');
   text('web-update-active',report?.active.id??'—');text('web-update-rollback-version',report?.rollback?.id??'—');text('web-update-status',webUpdateSummary(report));
  }
- function syncWebUpdate(){const ready=!busy&&!routingUi?.busy&&!!client.sessionExpiresAt;const choices=compactApprovedUpdates(webUpdateReport,maintenanceReport?.control?.installed);$('web-update-check').disabled=!ready;$('web-update-target').disabled=!ready||!choices.length;$('web-update-activate').disabled=!ready||!choices.some(r=>r.id===$('web-update-target').value);$('web-update-rollback').disabled=!ready||webUpdateReport?.active.id!==maintenanceReport?.control?.installed||!webRollbackChoice(webUpdateReport);}
- async function readWebUpdate(){showWebUpdate(null);const r=await client.webUpdate();showWebUpdate(r);}
- function submitWebUpdate(operation){if(webUpdateReport?.automatic!==true)return;const r=webUpdateReport,target=operation==='rollback'?webRollbackChoice(r):compactApprovedUpdates(r,maintenanceReport?.control?.installed).find(v=>v.id===$('web-update-target').value);if(!target||busy||routingUi?.busy||r.active.id!==maintenanceReport?.control?.installed)return;const title=operation==='rollback'?'Откатить':'Обновить';if(!doc.defaultView.confirm(`${title} Happ Control: ${r.active.id} → ${target.id}? Панель кратковременно перезапустится.`))return;
+ function submitWebUpdate(operation){if($('web-update-'+operation).disabled||webUpdateReport?.automatic!==true)return;const r=webUpdateReport,target=operation==='rollback'?webRollbackChoice(r):compactApprovedUpdates(r,maintenanceReport?.control?.installed).find(v=>v.id===$('web-update-target').value);if(!target||busy||routingUi?.busy||r.active.id!==maintenanceReport?.control?.installed)return;const title=operation==='rollback'?'Откатить':'Обновить';if(!doc.defaultView.confirm(`${title} Happ Control: ${r.active.id} → ${target.id}? Панель кратковременно перезапустится.`))return;
   const action={type:'web-update-select',operation,catalogRevision:r.catalogRevision,target};return run(async()=>{const receipt=await client.webUpdate(action,r.active);webAccepted=receipt.request;showWebUpdate({...r,pending:receipt.request,requestStatus:'pending'});notice('Обновление…');scheduleUpdatePoll(true);},'Запуск обновления…');
  }
  function updateStatus(report){
@@ -518,13 +571,16 @@ export function mountOwnerUi(doc,client=createOwnerClient()){
  }
  function syncCompactMaintenance(){
   const installed=maintenanceReport?.control?.installed,approved=compactApprovedUpdates(webUpdateReport,installed),w=webUpdateReport,c=cliUpdateReport;
-  const ready=!busy&&!routingUi?.busy&&!!client.sessionExpiresAt;
+  const s=client.snapshot;
+  if(maintenanceBasis&&maintenanceBasis!==s){maintenanceBasis=null;maintenanceSeen=false;}
+  const ready=!busy&&!routingUi?.busy&&!!client.sessionExpiresAt&&!!s&&!maintenanceBasis;
+  $('maintenance-check').disabled=$('web-update-check').disabled=!ready;
   const auto=w?.automatic===true,cliAuto=c?.automatic===true;
-  const changing=!!w?.pending||!!c?.pending||!!webAccepted||!!cliAccepted;
+  const changing=s?.readOnly||s?.lastOperation?.status==='pending'||(!s?.observed&&Array.isArray(s?.capabilities))||!!w?.pending||!!c?.pending||!!webAccepted||!!cliAccepted;
   const current=client.snapshot?.observed;
   const availableCli=c?.available?.[0],cliStopped=current?.running===false&&current?.autostart===false&&!current?.retryPending;
   $('maintenance-control-stage').hidden=true;$('maintenance-control-stage').disabled=true;
-  $('web-update-activate').hidden=false;$('web-update-activate').disabled=!ready||!auto||changing||!approved.length;
+  $('web-update-activate').hidden=false;$('web-update-activate').disabled=!ready||!auto||changing||!approved.some(r=>r.id===$('web-update-target').value);
   $('web-update-target').disabled=!ready||!auto||changing||!approved.length;
   $('web-update-rollback').disabled=!ready||!auto||changing||w?.active.id!==installed||!webRollbackChoice(w);
   $('maintenance-cli-stage').disabled=!ready||!cliAuto||changing||!availableCli||!cliStopped||c?.lastResult?.outcome==='unknown';
@@ -545,36 +601,60 @@ export function mountOwnerUi(doc,client=createOwnerClient()){
    maintenanceSeen=true;queueMicrotask(()=>{if(!busy&&!!client.sessionExpiresAt&&doc.defaultView.location.hash==='#capabilities/releases')void refreshMaintenanceSection();else maintenanceSeen=false;});
   }
  }
- async function readUpdateState(){
-  try{const latest=await client.webUpdate();showWebUpdate(latest);}catch(e){if(!client.sessionExpiresAt)throw e;}
-  try{cliUpdateReport=await client.cliUpdate();}catch(e){if(!client.sessionExpiresAt)throw e;}
+ async function refreshMaintenanceSection(poll=false){
+  const basis=client.snapshot;
+  if(!basis||!client.sessionExpiresAt||maintenanceBasis||busy||routingUi?.busy)return;
+  maintenanceSeen=true;maintenanceBasis=basis;
+  if(!poll){showMaintenance(null,'Проверяем версии…');showWebUpdate(null);cliUpdateReport=null;}
+  syncCompactMaintenance();
+  // The local catalogs need not wait for remote metadata. Enable actions only
+  // after reconciling all applicable reports against the same panel state.
+  async function load(read,apply){
+   let value=null;
+   try{value=await read();}catch{/* Only the failed card is unavailable. */}
+   if(!client.sessionExpiresAt){if(!busy){dismiss();render();}return;}
+   if(maintenanceBasis!==basis||client.snapshot!==basis)return;
+   if(value||!poll)apply(value);
+   syncCompactMaintenance();
+  }
+  try{
+   await Promise.all([
+    load(()=>client.webUpdate(),showWebUpdate),
+    load(()=>client.cliUpdate(),v=>{cliUpdateReport=v;}),
+    !poll&&load(()=>client.maintenance(),v=>{showMaintenance(v,v?'':'Не удалось проверить версии');showWebUpdate(webUpdateReport);})
+   ]);
+   if(maintenanceBasis!==basis||client.snapshot!==basis)return;
+   if(!poll&&(webUpdateReport?.pending||cliUpdateReport?.pending)){
+    webAccepted??=webUpdateReport?.pending;cliAccepted??=cliUpdateReport?.pending;scheduleUpdatePoll(true);
+   }
+  }finally{
+   if(maintenanceBasis===basis){maintenanceBasis=null;syncCompactMaintenance();}
+  }
  }
- async function refreshMaintenanceSection(){return run(async()=>{
-  maintenanceSeen=true;showMaintenance(null,'Проверяем версии…');showWebUpdate(null);cliUpdateReport=null;
-  try{showMaintenance(await client.maintenance(),'');}catch(e){showMaintenance(null,'Не удалось проверить версии');if(!client.sessionExpiresAt)throw e;}
-  await readUpdateState();notice('');if(webUpdateReport?.pending||cliUpdateReport?.pending){webAccepted=webUpdateReport?.pending??null;cliAccepted=cliUpdateReport?.pending??null;scheduleUpdatePoll(true);}
- },'Проверяем обновления…');}
  function scheduleUpdatePoll(reset=false){
   if(reset)updatePollUntil=Date.now()+120000;
   if(updatePoll!==null)return;
   updatePoll=doc.defaultView.setTimeout(async()=>{
    updatePoll=null;
+   if(busy||routingUi?.busy||maintenanceBasis){scheduleUpdatePoll();return;}
    if(!client.sessionExpiresAt){if(webAccepted){webAccepted=null;doc.defaultView.location.reload();}return;}
-   if(busy||routingUi?.busy){scheduleUpdatePoll();return;}
-   await run(async()=>{await readUpdateState();
+   const basis=client.snapshot,waiting=webAccepted;
+   await refreshMaintenanceSection(true);
+   if(!client.sessionExpiresAt&&waiting&&webAccepted===waiting){webAccepted=null;doc.defaultView.location.reload();return;}
+   if(!client.sessionExpiresAt)return;
+   if(!basis||basis!==client.snapshot){scheduleUpdatePoll();return;}
     if(webAccepted&&webUpdateReport?.lastResult?.requestId===webAccepted.requestId&&webUpdateReport.lastResult.outcome!=='unknown'){
      const applied=webUpdateReport.lastResult.outcome==='applied';webAccepted=null;if(applied){doc.defaultView.location.reload();return;}
     }
     if(cliAccepted&&cliUpdateReport?.lastResult?.requestId===cliAccepted.requestId&&cliUpdateReport.lastResult.outcome!=='unknown')cliAccepted=null;
-    notice('');
-   },'Обновление…');
-   if(!client.sessionExpiresAt&&webAccepted){webAccepted=null;doc.defaultView.location.reload();return;}
+   syncCompactMaintenance();
    if(webAccepted||cliAccepted||webUpdateReport?.pending||cliUpdateReport?.pending){
     if(Date.now()<updatePollUntil)scheduleUpdatePoll();else notice('Не удалось подтвердить завершение обновления. Проверь версии.','warn');
    }
   },3000);
  }
  function submitCliUpdate(){
+  if($('maintenance-cli-stage').disabled)return;
   const r=cliUpdateReport,target=r?.available?.[0],o=client.snapshot?.observed;
   if(!r?.automatic||!target||r.pending||webUpdateReport?.pending||r.lastResult?.outcome==='unknown'||o?.running!==false||o?.autostart!==false||o?.retryPending||busy||routingUi?.busy)return;
   if(!doc.defaultView.confirm(`Обновить happ-cli: ${r.selected.version} → ${target.version}? Подключение останется выключенным.`))return;
@@ -582,18 +662,17 @@ export function mountOwnerUi(doc,client=createOwnerClient()){
  }
  function syncControls(){
   modeEditor.sync();
-  syncWebUpdate();
-  $('maintenance-check').disabled=busy||!!routingUi?.busy||!client.sessionExpiresAt;
-  for(const key of ['control','cli'])$('maintenance-'+key+'-stage').disabled=busy||!!routingUi?.busy||!client.sessionExpiresAt||!maintenanceDownloadReport||maintenanceDownloadReport.unavailable||!maintenanceDownloadReport.candidates[key]||!!maintenanceDownloadReport.staged[key];
   syncCompactMaintenance();
   membership.sync();
   const s=client.snapshot,ready=!busy&&!routingUi?.busy&&s?.readOnly!==true&&observationStatus(s)==='observed';
+  $('diagnostics-refresh').disabled=busy||!client.sessionExpiresAt||diagnosticBasis===s;
   const fixtureReady=!busy&&s?.subscriptionFixtureAvailable===true&&Boolean(client.sessionExpiresAt),f=fixtureState,number=Number($('fixture-profile').value),selector=Number($('fixture-selector').value),prepare=fixtureReady&&f&&!f.proposal&&!f.rollbackAvailable;
   $('fixture-refresh').disabled=!fixtureReady;$('fixture-profile').disabled=!prepare;$('fixture-use').disabled=!prepare||!number||number===f?.current.active;$('fixture-remove').disabled=!prepare||!number||f?.current.profiles===1;$('fixture-import').disabled=!prepare;
   $('fixture-selector').disabled=!fixtureReady||!f?.proposal;$('fixture-publish').disabled=!fixtureReady||!f?.proposal?.selectors.includes(selector);$('fixture-rollback').disabled=!fixtureReady||!f?.rollbackAvailable;
-  for(const button of $('subscription-list').querySelectorAll('.subscription-update'))button.disabled=busy||!s?.capabilities?.includes('subscription-refresh')||observationStatus(s)!=='observed'||(s?.observed?.connectionMode&&diagnostic?.subscriptions?.refreshTicket!==s.observed.catalogRevision)||!/^[a-f0-9]{64}$/.test(diagnostic?.subscriptions?.refreshTicket??'');
+  for(const button of $('subscription-list').querySelectorAll('.subscription-update'))button.disabled=!ready||!s?.capabilities?.includes('subscription-refresh')||(s?.observed?.connectionMode&&diagnostic?.subscriptions?.refreshTicket!==s.observed.catalogRevision)||!/^[a-f0-9]{64}$/.test(diagnostic?.subscriptions?.refreshTicket??'');
   for(const b of $('subscription-list').querySelectorAll('.subscription-choose'))b.disabled=!ready||!s?.capabilities?.includes('subscription-select')||b.dataset.available!=='true'||diagnostic?.subscriptions?.refreshTicket!==s?.observed?.catalogRevision;
-  $('refresh').disabled=busy||!!routingUi?.busy;$('logout').disabled=busy||!!routingUi?.busy||!client.sessionExpiresAt;$('release-check').disabled=busy||!client.sessionExpiresAt;$('tunnel-check').disabled=s?.observed?.connectionMode==='proxy'||busy||!client.sessionExpiresAt||!s?.observed?.running;
+  $('refresh').disabled=busy||!!routingUi?.busy;$('logout').disabled=busy||!!routingUi?.busy||!client.sessionExpiresAt;$('release-check').disabled=busy||!client.sessionExpiresAt;
+  $('tunnel-check').disabled=!ready||tunnelBasis===s||s?.observed?.connectionMode==='proxy'||!client.sessionExpiresAt||!s?.observed?.running;
   $('server-ping').disabled=(s?.observed?.serverIds?.length>128)||!ready||pingLoading||pingResult?.status==='running'||!s?.observed?.catalogRevision||!s?.observed?.serverIds.length;
   $('release-prepare').disabled=!ready||!client.sessionExpiresAt||!reviewVersion;
   for(const [id,type] of [['power','power'],['autostart','autostart'],['health','health-check'],['node-select','select'],['rule-draft','config-propose'],['propose','config-propose']])$(id).disabled=!ready||!can(s,type);
@@ -609,7 +688,7 @@ export function mountOwnerUi(doc,client=createOwnerClient()){
   const options=[make('option','Все протоколы'),...protocols.map(p=>{const n=make('option',p);n.value=p;return n;})];options[0].value='';protocol.replaceChildren(...options);protocol.value=protocols.includes(old)?old:'';
   const country=$('server-country'),oldCountry=country.value,displayCountry=new Intl.DisplayNames(['ru'],{type:'region',fallback:'none'}),countries=[...new Set(all.map(r=>r.countryHint).filter(Boolean))].sort();
   const countryOptions=[make('option','Все страны'),...countries.map(c=>{const n=make('option',displayCountry.of(c)??c);n.value=c;return n;}),make('option','Неизвестно')];countryOptions[0].value='';countryOptions.at(-1).value='unknown';country.replaceChildren(...countryOptions);country.value=countries.includes(oldCountry)||oldCountry==='unknown'?oldCountry:'';
-  const key=latencyKey(o);text('server-ping-path',o?.connectionMode?'ICMP RTT до сервера по маршруту хоста, не HTTPS через сервер.':'Xray: HTTPS GET (любой HTTP-ответ, до 5 с); публичные IPv4. '+(o?.running?'Маршрут может проходить через VPN.':'Текущий маршрут хоста.'));
+  const key=client.snapshot?.readOnly?null:latencyKey(o);text('server-ping-path',o?.connectionMode?'ICMP RTT до сервера по маршруту хоста, не HTTPS через сервер.':'Xray: HTTPS GET (любой HTTP-ответ, до 5 с); публичные IPv4. '+(o?.running?'Маршрут может проходить через VPN.':'Текущий маршрут хоста.'));
   if(pingRoute!==key){pingResult=null;pingRoute=key;pingLoadedKey=null;}
   const p=pingResult,progress=$('server-ping-progress');progress.hidden=!p||p.status==='idle';progress.max=p?.total||1;progress.value=p?.done||0;
   text('server-ping',p?.status==='running'?'Проверяем…':'↻ Проверить все');
@@ -624,13 +703,17 @@ export function mountOwnerUi(doc,client=createOwnerClient()){
   if(focused)requestAnimationFrame(()=>{if(doc.activeElement===doc.body)[...$('server-list').querySelectorAll('button')].find(b=>b.dataset.selector===focused)?.focus({preventScroll:true});});
   renderList('server-list',rows.map(r=>`${r.id.replace(/^node-/,'')} · ${r.label}${r.countryHint?` · ${displayCountry.of(r.countryHint)??r.countryHint}`:''}${r.id===o?.selected&&!o?.connectionPending?' · выбран':''}`),o?'Нет совпадений':'Список серверов недоступен');
   if(rows.length)[...$('server-list').children].forEach((item,i)=>{const view=latencyBadge(measured.get(rows[i].id));const row=rows[i];Object.assign(item.dataset,{selector:row.id,name:row.label,protocol:row.protocol||'',country:row.countryHint||'',configured:String(row.id===o?.selected&&!o?.connectionPending),connected:String(!!o?.running&&row.id===o?.connectedNode&&!o?.connectionPending&&!o?.pendingApply)});item.dataset.ping=view.label;item.dataset.pingTone=view.tone;item.dataset.pingHistory=view.history;item.dataset.pingHint=view.hint;});
-  const profile=diagnostic?.subscriptions?.profiles?.find(p=>p.number===o?.selectedProfile);
+  renderEndpoint(o);
+ }
+ function renderEndpoint(o){
+  const profiles=o?.catalogRevision&&diagnostic?.subscriptions?.refreshTicket!==o.catalogRevision?null:diagnostic?.subscriptions?.profiles;
+  const profile=profiles?.find(p=>p.number===o?.selectedProfile);
   const title=profile?.title??(o?.selectedProfile?'Подписка '+o.selectedProfile:'—');text('inventory-profile',title+(o?.pendingApply?' · список для следующего запуска':o?.connectionPending?' · VPN другой подписки':''));
-  const running=client.snapshot?.readOnly===true&&diagnostic?diagnostic.happ?.running:o?.running;
-  const connected=running===true&&o?.running===true,stopped=running===false&&o?.running===false;
+  const connected=o?.running===true,stopped=o?.running===false&&!['external','recovery'].includes(o.connectionIssue);
   const number=connected?o.connectionProfile:stopped?o.selectedProfile:null;
-  const profileTitle=Number.isSafeInteger(number)&&number>0?(diagnostic?.subscriptions?.profiles?.find(p=>p.number===number)?.title??('Подписка '+number)):'—';
-  text('active-node',connected&&o.connectedNode?(o.connectedLabel||o.connectedNode):stopped?(all.find(r=>r.id===o.selected)?.label??o.selected??'Не выбран'):'Неизвестно');
+  const profileTitle=Number.isSafeInteger(number)&&number>0?(profiles?.find(p=>p.number===number)?.title??('Подписка '+number)):'—';
+  text('endpoint-caption',connected?'Текущий сервер':stopped?'Выбранный сервер':'Сервер');
+  text('active-node',connected&&o.connectedNode?(o.connectedLabel||o.connectedNode):stopped?(o.serverLabels?.[o.serverIds.indexOf(o.selected)]??o.selected??'Не выбран'):'Неизвестно');
   text('connection-profile',profileTitle);
   text('select-node',o?.connectionPending?'Подключить':'Выбрать сервер');
  }
@@ -641,10 +724,17 @@ export function mountOwnerUi(doc,client=createOwnerClient()){
   const desired=source?.desired,mode=managed?o.connectionMode:desired?.mode,ports=!unsettled&&desired?.mode==='proxy'?desired.proxy:null,applied=managed?(o.running?mode:null):unsettled?null:value?.applied?.mode;
   $('instance-mode-card').hidden=!mode;$('instance-proxy').hidden=!ports;for(const id of ['diagnostics-internet','diagnostics-lan','diagnostics-route']){$(id).hidden=mode==='proxy';$(id).previousElementSibling.hidden=mode==='proxy';}
   text('instance-desired',mode==='tun'?'TUN':mode==='proxy'?'Proxy':'—');
-  text('instance-applied',applied==='tun'?'TUN':applied==='proxy'?'Proxy':managed&&!o.running?'Не применён (остановлен)':'Не подтверждён');
+  text('instance-applied',applied==='tun'?'TUN':applied==='proxy'?'Proxy':managed&&!o.running&&!s.readOnly?'Не применён (остановлен)':'Не подтверждён');
   $('instance-http').value=ports?'http://127.0.0.1:'+ports.httpPort:'';
   $('instance-socks').value=ports?'socks5h://127.0.0.1:'+ports.socksPort:'';
-  const health=client.sessionExpiresAt&&(!managed||(bound&&diagnostic?.happ?.running===o.running))?diagnostic?.proxyHealth:null;for(const key of ['http','socks'])text('instance-'+key+'-health',health?.[key]?`${health[key].listener} / HTTPS: ${health[key].https}${health[key].exitIp?' · '+health[key].exitIp:''}${health[key].country?' · '+health[key].country:''}`:'—');text('instance-policy',health?.routingUnchanged===true?'Маршруты совпадают со снимком при запуске':health?.routingUnchanged===false?'Маршруты отличаются от снимка при запуске':'Маршруты: нет подтверждения');
+  const health=client.sessionExpiresAt&&(!managed||(bound&&o.running&&diagnostic?.happ?.running===true))?diagnostic?.proxyHealth:null;
+  for(const key of ['http','socks']){
+   const p=health?.[key];
+   const listener=p?.listener==='listening'?'Порт открыт':p?.listener==='unavailable'?'Порт недоступен':'Порт не проверен';
+   const https=p?.https==='verified'?'ответ получен':p?.https==='failed'?'ошибка проверки':'нет подтверждения';
+   text('instance-'+key+'-health',p?`${listener} · HTTPS: ${https}${p.exitIp?' · '+p.exitIp:''}${p.country?' · '+p.country:''}`:'—');
+  }
+  text('instance-policy',health?.routingUnchanged===true?'Маршруты совпадают со снимком при запуске':health?.routingUnchanged===false?'Маршруты отличаются от снимка при запуске':'Маршруты: нет подтверждения');
  }
  function render(){
   const s=client.snapshot,expires=client.sessionExpiresAt,o=s?.observed,op=s?.lastOperation;
@@ -657,13 +747,27 @@ export function mountOwnerUi(doc,client=createOwnerClient()){
   text('empty-copy',expires?'Обнови состояние. Действия заблокированы.':'');
   text('revision',s?.readOnly===true?'Только чтение':s?`REV ${s.revision}`:'REV —');text('loaded',s?.readOnly===true?'Управление отключено':s&&loadedAt?`Получено ${formatTime(loadedAt)} · ${Array.isArray(s.capabilities)?'состояние хоста':'снимок'}`:'Снимок не получен');
   const mode=observationStatus(s);text('observation',({observed:'Снимок доступен',pending:'Операция выполняется',unknown:'Состояние неизвестно',unavailable:'Снимок недоступен'})[mode]);$('observation').dataset.tone=mode==='observed'?'good':mode==='unavailable'?'neutral':'warn';
-  $('observation-help').hidden=mode==='observed';text('observation-help',mode==='pending'?'Действия заблокированы до завершения операции. Обнови позже.':Array.isArray(s?.capabilities)?'Действия заблокированы: нет данных хоста.':'Действия заблокированы: нет нового наблюдения. Обновление читает снимок, не опрашивает хост.');
-  text('power-state',o?.retryPending?'Ожидание повтора':boolLabel(o?.running));
-  text('power',o?.retryPending?'Отменить повтор':o?.running?'Выключить':'Включить');text('autostart',o?.autostart?'Выключить':'Включить');text('health',o?.healthCheck?'Выключить':'Включить');
-  text('autostart-state',boolLabel(o?.autostart));text('health-state',boolLabel(o?.healthCheck));
-  if(Array.isArray(s?.capabilities)&&!can(s,'health-check'))text('health-state','Не проверяется');
-  if(s?.readOnly===true&&diagnostic){text('power-state',boolLabel(diagnostic.happ?.running));text('autostart-state',boolLabel(diagnostic.happ?.autostart));text('observation','Диагностика хоста');$('observation').dataset.tone='neutral';text('observation-help','Только чтение: управление отключено.');}
-  for(const [id,key] of [['power','running'],['autostart','autostart'],['health','healthCheck']])$(id).setAttribute('aria-label',id==='power'&&o?.retryPending?'Отменить повтор подключения':`${labels[id==='health'?'health-check':id]}: ${boolLabel(o?.[key])}. ${o?.[key]?'Выключить':'Включить'}`);
+  $('observation-help').hidden=mode==='observed';text('observation-help',mode==='observed'?'':mode==='pending'?'Действия заблокированы до завершения операции. Обнови позже.':Array.isArray(s?.capabilities)?'Действия заблокированы: нет данных хоста.':'Действия заблокированы: нет нового наблюдения. Обновление читает снимок, не опрашивает хост.');
+  const fallback=s?.readOnly&&!o&&!Array.isArray(s.capabilities)?diagnostic?.happ:null;
+  const [title,detail]=connectionStatus(o??fallback);
+  text('power-state',title);
+  const running=(o??fallback)?.running;
+  $('power-state').closest('.channel').dataset.state=running?'on':running===false&&!detail?'off':'unknown';
+  if(detail&&mode==='observed'){
+   text('observation',o.retryPending?'Запуск отложен':s.readOnly?'Только чтение':'Последняя попытка');
+   $('observation').dataset.tone='warn';$('observation-help').hidden=false;text('observation-help',detail);
+  }
+  text('power',s?.readOnly?'Только чтение':o?.retryPending?'Отменить повтор':o?.running?'Выключить':'Включить');text('autostart',o?.autostart?'Выключить':'Включить');text('health',o?.healthCheck?'Выключить':'Включить');
+  text('autostart-state',boolLabel((o??fallback)?.autostart));text('health-state',boolLabel(o?.healthCheck));
+  if(!s?.readOnly&&Array.isArray(s?.capabilities)&&!can(s,'health-check'))text('health-state','Не проверяется');
+  if(fallback){text('observation','Диагностика хоста');$('observation').dataset.tone='neutral';text('observation-help','Только чтение: управление отключено.');}
+  $('power').setAttribute('aria-label',o?.retryPending?'Отменить повтор подключения':`${labels.power}: ${title}. ${$('power').textContent}`);
+  for(const [id,key] of [['autostart','autostart'],['health','healthCheck']])$(id).setAttribute('aria-label',`${labels[id==='health'?'health-check':id]}: ${boolLabel(o?.[key])}. ${o?.[key]?'Выключить':'Включить'}`);
+  if(tunnelRevision!==s?.revision||!o?.running||(tunnelBasis&&tunnelBasis!==s)){
+   tunnelBasis=null;
+   tunnelRevision=s?.revision;
+   text('tunnel-result',!o?.running?'Нет замера':o.connectionMode==='proxy'?'Проверка прокси — в параметрах клиента.':'Клиент запущен локально. HTTPS не проверен.');
+  }
   renderServers(o,true);
   renderList('observed-rules',o?.exclusions??[],Array.isArray(s?.capabilities)&&!can(s,'config-apply')?'Управление правилами недоступно':o?'Нет правил':'Наблюдение недоступно');const basis=o&&JSON.stringify(o.exclusions);if(basis!==draftBasis){draftBasis=basis;$('rule-draft').value=o?.exclusions.join('\n')??'';}
   const baseline=s?.lastKnownGood;text('baseline-count',baseline?`${baseline.exclusions.length} правил`:'Нет проверенной версии');renderList('baseline-rules',baseline?.exclusions??[],baseline?'Пустой список':'База неизвестна');
@@ -685,15 +789,56 @@ export function mountOwnerUi(doc,client=createOwnerClient()){
   finally{busy=false;render();}
  }
  async function readDiagnostics(){
+  const basis=client.snapshot;
+  if(!client.sessionExpiresAt)return false;
+  diagnosticBasis=basis;$('diagnostics-refresh').disabled=true;
   text('diagnostics-status','Проверяем…');
   try{const d=await client.diagnostics(),rows=d.subscriptions?.profiles;
-    diagnostic=!d.subscriptions||(Array.isArray(rows)&&rows.length<=2000&&rows.every((p,i)=>p?.number===i+1&&(p.title==null||safeMembershipTitle(p.title))))?d:{...d,subscriptions:null};const route=v=>v?.dev?`${v.dev} · table ${v.table}`:'Неизвестно';text('diagnostics-happ',`${d.happ?.version??'—'} · ${boolLabel(d.happ?.running)}`);text('diagnostics-autostart',boolLabel(d.happ?.autostart));text('diagnostics-tailnet',boolLabel(d.tailscale?.running));text('diagnostics-exit',boolLabel(d.tailscale?.exitNodeConfigured));text('diagnostics-warnings',Number.isSafeInteger(d.tailscale?.healthWarningCount)?String(d.tailscale.healthWarningCount):'Неизвестно');text('diagnostics-internet',route(d.routes?.internet));text('diagnostics-lan',route(d.routes?.lan));text('diagnostics-route',route(d.routes?.tailnet));text('diagnostics-status',`Снимок ${new Date(d.sampledAt).toLocaleString('ru-RU')} · только чтение`);return true;}
-  catch{diagnostic=null;for(const id of diagnosticIds)text(id,'—');text('diagnostics-status','Диагностика недоступна.');return false;}
+    if(basis!==client.snapshot||!client.sessionExpiresAt)return false;
+    diagnostic=!d.subscriptions||(Array.isArray(rows)&&rows.length<=2000&&rows.every((p,i)=>p?.number===i+1&&(p.title==null||safeMembershipTitle(p.title))))?d:{...d,subscriptions:null};
+    const route=v=>v?.dev?`${v.dev} · table ${v.table}`:'Неизвестно';
+    const o=basis?.observed,connection=o?.connectionIssue||o?.retryPending?connectionStatus(o)[0]:connectionStatus(d.happ)[0];
+    text('diagnostics-happ',`${d.happ?.version??'—'} · ${connection}`);text('diagnostics-autostart',boolLabel(d.happ?.autostart));
+    text('diagnostics-tailnet',boolLabel(d.tailscale?.running));text('diagnostics-exit',boolLabel(d.tailscale?.exitNodeConfigured));
+    text('diagnostics-warnings',Number.isSafeInteger(d.tailscale?.healthWarningCount)?String(d.tailscale.healthWarningCount):'Неизвестно');
+    text('diagnostics-internet',route(d.routes?.internet));text('diagnostics-lan',route(d.routes?.lan));text('diagnostics-route',route(d.routes?.tailnet));
+    text('diagnostics-status',`Снимок ${new Date(d.sampledAt).toLocaleString('ru-RU')} · только чтение`);return true;
+  }
+  catch{
+   if(basis!==client.snapshot)return false;
+   diagnostic=null;for(const id of diagnosticIds)text(id,'—');text('diagnostics-status','Диагностика недоступна.');return false;
+  }finally{
+   if(diagnosticBasis===basis)diagnosticBasis=null;
+   if(!client.sessionExpiresAt){if(!busy){dismiss();render();}}
+   else if(client.snapshot===basis){
+    if(basis?.readOnly&&!basis.observed)render();
+    else{
+     renderEndpoint(basis?.observed);renderInstanceMode(diagnostic?.connectionMode);
+     renderSubscriptions({value:diagnostic?.subscriptions,revision:null});syncControls();
+    }
+   }
+  }
  }
- function refresh(){return run(async()=>{await client.refresh();loadedAt=Date.now();if(client.snapshot?.readOnly||Array.isArray(client.snapshot?.capabilities)){const ok=await readDiagnostics();notice(ok?(client.snapshot?.readOnly?'Диагностика обновлена · только чтение.':client.snapshot?.observed?'Состояние обновлено.':'Диагностика доступна; управление недоступно.'):'Диагностика недоступна.',client.snapshot?.readOnly||!client.snapshot?.observed?'warn':'neutral');}else notice('Сохранённый снимок · без нового опроса хоста.');},'Обновляем состояние…');}
+ function refresh(){return run(async()=>{
+  await client.refresh();loadedAt=Date.now();const s=client.snapshot;
+  if(!s?.readOnly&&!Array.isArray(s?.capabilities)){notice('Сохранённый снимок · без нового опроса хоста.');return;}
+  diagnostic=null;for(const id of diagnosticIds)text(id,'—');
+  notice(s.observed?'Состояние обновлено.':'Управление недоступно.',s.observed?'neutral':'warn');
+  if(s.lastOperation?.status!=='pending')void readDiagnostics().then(ok=>{
+   if(ok&&client.snapshot===s&&!s.observed&&!busy)notice('Диагностика доступна; управление недоступно.','warn');
+  });
+ },'Обновляем состояние…');}
+ async function refreshProfiles(){
+  const basis=client.snapshot,prior=diagnostic?.subscriptions?.refreshTicket;
+  if(await readDiagnostics()&&client.snapshot===basis&&prior&&prior!==basis?.observed?.catalogRevision&&diagnostic?.subscriptions?.refreshTicket===prior){
+   // Older brokers can return the previous ticket briefly. Retry only the read.
+   await new Promise(resolve=>setTimeout(resolve,5200));
+   if(client.snapshot===basis&&diagnostic?.subscriptions?.refreshTicket===prior)await readDiagnostics();
+  }
+ }
  function submitSubscriptionRefresh(action,revision){
   return run(async()=>{const result=await client.act(action,revision);loadedAt=Date.now();const status=result.lastOperation?.status;
-   if(status==='succeeded'){await readDiagnostics();notice(action.type==='subscription-select'?'Подписка выбрана. Серверы обновлены.':'Подписка обновлена. Туннель не прерывался.','good');}
+   if(status==='succeeded'){void refreshProfiles();notice(action.type==='subscription-select'?'Подписка выбрана. Серверы обновлены.':'Подписка обновлена. Туннель не прерывался.','good');}
    else notice(status==='pending'?(action.type==='subscription-select'?'Выбираем подписку…':'Обновляем у поставщика…'):'Действие не подтверждено. Проверь состояние.','warn');
   },action.type==='subscription-select'?'Выбираем подписку…':'Получение подписки…');
  }
@@ -721,9 +866,18 @@ export function mountOwnerUi(doc,client=createOwnerClient()){
  $('fixture-import').addEventListener('click',()=>fixtureAction('fixture-import',{type:'subscription-prepare',operation:'import'}));
  $('fixture-publish').addEventListener('click',()=>fixtureAction('fixture-publish',{type:'subscription-publish',selector:Number($('fixture-selector').value)}));
  $('fixture-rollback').addEventListener('click',()=>fixtureAction('fixture-rollback',{type:'subscription-rollback'}));
- $('tunnel-check').addEventListener('click',async()=>{if(busy)return;busy=true;syncControls();text('tunnel-result','Проверяем…');try{const r=await client.tunnelCheck();tunnelHistory=recordTunnelHistory(tunnelHistory,r);renderTunnelHistory();text('tunnel-result',r.status==='measured'?`${r.ms} мс · ${r.selected} · HTTPS 204 · ${new Date(r.at).toLocaleTimeString('ru-RU')}`:'Нет замера или состояние изменилось.');}catch(e){text('tunnel-result','Проверка недоступна.');}finally{busy=false;if(client.sessionExpiresAt)syncControls();else render();}});
+ $('tunnel-check').addEventListener('click',async()=>{
+  if($('tunnel-check').disabled)return;
+  const basis=client.snapshot;tunnelBasis=basis;syncControls();text('tunnel-result','Проверяем HTTPS…');
+  try{
+   const r=await client.tunnelCheck();if(client.snapshot!==basis)return;
+   tunnelHistory=recordTunnelHistory(tunnelHistory,r);renderTunnelHistory();
+   text('tunnel-result',r.status==='measured'?`${r.ms} мс · ${r.selected} · HTTPS 204 · ${new Date(r.at).toLocaleTimeString('ru-RU')}`:'Ответ HTTPS 204 не подтверждён.');
+  }catch{if(client.snapshot===basis)text('tunnel-result','Проверка HTTPS недоступна.');}
+  finally{if(tunnelBasis===basis)tunnelBasis=null;if(client.sessionExpiresAt)syncControls();else if(!busy){dismiss();render();}}
+ });
  async function fetchLatency(mode){
-  const key=latencyKey(client.snapshot?.observed);if(!key||pingLoading||busy||!client.sessionExpiresAt||observationStatus(client.snapshot)!=='observed')return;
+  const key=latencyKey(client.snapshot?.observed);if(!key||pingLoading||busy||!client.sessionExpiresAt||client.snapshot?.readOnly||observationStatus(client.snapshot)!=='observed')return;
   pingLoading=true;syncControls();try{const p=await client.serverPing(mode);if(latencyKey(client.snapshot?.observed)!==key||!client.sessionExpiresAt)return;pingRoute=key;pingLoadedKey=key;pingResult=p;renderServers(client.snapshot.observed);}
   catch{if(latencyKey(client.snapshot?.observed)===key){pingLoadedKey=key;pingResult=null;renderServers(client.snapshot?.observed);text('server-ping-status','Проверка недоступна. Повтори.');}}
   finally{pingLoading=false;if(client.sessionExpiresAt)syncControls();else render();}
@@ -734,7 +888,7 @@ export function mountOwnerUi(doc,client=createOwnerClient()){
  $('rule-import').addEventListener('change',async()=>{const input=$('rule-import'),file=input.files?.[0];input.value='';if(!file||busy||!can(client.snapshot,'config-propose')||observationStatus(client.snapshot)!=='observed')return;const rev=client.snapshot.revision;try{if(file.size>65536)throw Error('Файл превышает 64 КиБ.');const contents=await file.text();if(busy||!client.sessionExpiresAt||client.snapshot?.revision!==rev)return;const result=mergeRuleImport($('rule-draft').value,contents);$('rule-draft').value=result.rules.join('\n');notice(`В черновике +${result.added} правил. Не применено.`);}catch(e){notice(e.message,'bad');}});
  $('maintenance-cli-stage').addEventListener('click',()=>void submitCliUpdate());
  $('web-update-target').addEventListener('change',syncControls);
- $('web-update-check').addEventListener('click',()=>void run(async()=>{await readWebUpdate();notice('Локальный каталог получен.');},'Проверяем локальное состояние…'));
+ $('web-update-check').addEventListener('click',()=>void refreshMaintenanceSection(true));
  $('web-update-activate').addEventListener('click',()=>void submitWebUpdate('activate'));
  $('web-update-rollback').addEventListener('click',()=>void submitWebUpdate('rollback'));
  $('maintenance-check').addEventListener('click',()=>void refreshMaintenanceSection());
@@ -743,22 +897,42 @@ export function mountOwnerUi(doc,client=createOwnerClient()){
  $('release-prepare').addEventListener('click',async()=>{if(busy||!reviewVersion||$('release-prepare').disabled)return;busy=true;syncControls();text('release-prepare-result','Проверяем файлы…');try{const r=await client.prepareRelease(reviewVersion);text('release-prepare-result',`${r.version} · SHA-256 архива: ${r.sha256} · SHA-256 бинарного файла: ${r.binarySha256}. Контрольная сумма и структура проверены; подлинность независимо не подтверждена. Файлы не сохранены, ничего не установлено и не запущено.`);}catch(e){reviewVersion=null;text('release-prepare-result','Проверка файлов не выполнена. Проверь версию заново.');}finally{busy=false;if(client.sessionExpiresAt)syncControls();else render();}});
  for(const [id,event] of [['server-search','input'],['server-protocol','change'],['server-country','change'],['server-sort','change']])$(id).addEventListener(event,()=>{renderServers(client.snapshot?.observed);syncControls();});
  for(const key of ['http','socks'])$('instance-'+key+'-copy').addEventListener('click',async()=>{const input=$('instance-'+key);if(!client.sessionExpiresAt||!input.value)return;input.select();try{await doc.defaultView.navigator.clipboard.writeText(input.value);notice('Адрес скопирован.');}catch{notice('Выделен адрес для копирования.','warn');}});
- $('diagnostics-refresh').addEventListener('click',async()=>{
-  if(busy||!client.sessionExpiresAt)return;busy=true;syncControls();$('diagnostics-refresh').disabled=true;
-  try{await readDiagnostics();}
-  finally{busy=false;render();}
- });
+ $('diagnostics-refresh').addEventListener('click',()=>{if(!$('diagnostics-refresh').disabled)void readDiagnostics();});
  $('select-node').addEventListener('click',()=>{const o=client.snapshot?.observed,id=$('node-select').value;if(o?.serverIds.includes(id)&&(o.selected!==id||o.connectionPending)){const label=o.serverLabels?.[o.serverIds.indexOf(id)],target=label&&label!==id?label+' ('+id+')':id;
    ask({type:'select',id},'Выбрать сервер?',`${target}. ${o.running?'Соединение может прерваться.':'Для следующего подключения.'}`);}});
  $('propose-form').addEventListener('submit',e=>{e.preventDefault();const o=client.snapshot?.observed;if(!o||busy)return;try{const exclusions=parseExclusions($('rule-draft').value);if(JSON.stringify(exclusions)===JSON.stringify(o.exclusions)){notice('Нет изменений.','warn');return;}if(new TextEncoder().encode(JSON.stringify({revision:client.snapshot.revision,action:{type:'config-propose',value:{exclusions}}})).length>8192)throw new Error('Запрос превышает 8 КиБ. Сократи список.');ask({type:'config-propose',value:{exclusions}},'Создать предложение?', 'Правила хоста не меняются. Применение — отдельное подтверждение.',[o.exclusions,exclusions]);}catch(error){notice(error.message,'bad');}});
  $('apply-proposal').addEventListener('click',()=>{const s=client.snapshot;if(!s?.observed||!s.proposal)return;ask({type:'config-apply',proposalRevision:s.proposal.revision},'Применить правила?',`Предложение REV ${s.proposal.revision}. Изменение может повлиять на маршрутизацию.`,[s.observed.exclusions,s.proposal.config.exclusions]);});
  $('cancel-confirm').addEventListener('click',dismiss);dialog.addEventListener('cancel',dismiss);
- $('confirm-submit').addEventListener('click',()=>{if(!confirmation||busy)return;const {action,revision}=confirmation;run(async()=>{const result=await client.act(action,revision);loadedAt=Date.now();const status=result.lastOperation?.status;if(status==='succeeded'&&result.observed?.connectionMode&&['power','select','health-check','config-apply'].includes(action.type))await readDiagnostics();notice(status==='succeeded'?'Результат подтверждён.':status==='proposed'?'Предложение сохранено · не применено.':status==='pending'?'Операция выполняется.':status==='unknown'?'Результат неизвестен. Запрос не повторялся.':'Результат не подтверждён. Проверь состояние.',status==='succeeded'?'good':status==='failed'?'bad':'warn');},'Выполняется · показан прежний снимок. Не повторяй действие.');});
- $('logout').addEventListener('click',()=>{if(!client.sessionExpiresAt||busy)return;run(async()=>{await client.logout();loadedAt=null;notice('Выход выполнен. Сеанс провайдера может оставаться активным.');},'Завершение сеанса…');});
- const timer=setInterval(()=>{if(sessionWasActive&&!client.sessionExpiresAt){dismiss();render();notice('Сеанс истёк. Войди снова.','warn');}else if(!busy&&Array.isArray(client.snapshot?.capabilities)&&client.snapshot?.lastOperation?.status==='pending'){void run(async()=>{await client.refresh();loadedAt=Date.now();const status=client.snapshot?.lastOperation?.status;if(status==='succeeded'&&client.snapshot?.observed?.connectionMode&&['power','select','health-check','config-apply'].includes(client.snapshot.lastOperation.type))await readDiagnostics();if(status!=='pending'&&isMembership(client.snapshot?.lastOperation?.type)){await readDiagnostics();notice('Проверь обновлённый список подписок.','warn');return;}if(status!=='pending'&&['subscription-refresh','subscription-select'].includes(client.snapshot?.lastOperation?.type)){const selected=client.snapshot.lastOperation.type==='subscription-select';const prior=diagnostic?.subscriptions?.refreshTicket;await readDiagnostics();if(status==='succeeded'&&diagnostic?.subscriptions?.refreshTicket===prior){await new Promise(r=>setTimeout(r,5200));await readDiagnostics();}notice(status==='succeeded'?(selected?'Подписка выбрана. Серверы обновлены.':'Подписка обновлена. Туннель не прерывался.'):'Обновление не подтверждено. Проверь состояние; повтора нет.',status==='succeeded'?'good':'warn');return;}notice(status==='succeeded'?'Результат подтверждён.':status==='pending'?'Операция выполняется…':'Результат не подтверждён. Проверь состояние перед повтором.',status==='succeeded'?'good':'warn');},'Проверка операции…');}},2000);
+ $('confirm-submit').addEventListener('click',()=>{if(!confirmation||busy)return;const {action,revision}=confirmation;run(async()=>{
+  const result=await client.act(action,revision);loadedAt=Date.now();const status=result.lastOperation?.status;
+  if(status!=='pending'&&result.observed?.connectionMode&&action.type!=='config-propose')void readDiagnostics();
+  notice(status==='succeeded'?'Результат подтверждён.':status==='proposed'?'Предложение сохранено · не применено.':status==='pending'?'Операция выполняется.':status==='unknown'?'Результат неизвестен. Запрос не повторялся.':'Результат не подтверждён. Проверь состояние.',status==='succeeded'?'good':status==='failed'?'bad':'warn');
+ },'Выполняется · показан прежний снимок. Не повторяй действие.');});
+ $('logout').addEventListener('click',()=>{if(!client.sessionExpiresAt||busy)return;run(async()=>{
+  await client.logout();loadedAt=null;
+  if(updatePoll!==null)doc.defaultView.clearTimeout(updatePoll);
+  updatePoll=null;webAccepted=cliAccepted=maintenanceBasis=null;
+  notice('Выход выполнен. Сеанс провайдера может оставаться активным.');
+ },'Завершение сеанса…');});
+ const timer=setInterval(()=>{
+  if(busy)return;
+  if(sessionWasActive&&!client.sessionExpiresAt){dismiss();render();notice('Сеанс истёк. Войди снова.','warn');return;}
+  if(!Array.isArray(client.snapshot?.capabilities)||client.snapshot.lastOperation?.status!=='pending')return;
+  void run(async()=>{
+   await client.refresh();loadedAt=Date.now();const {type,status}=client.snapshot?.lastOperation??{};
+   if(status==='pending'){notice('Операция выполняется…','warn');return;}
+   if(['subscription-refresh','subscription-select'].includes(type)){
+    void refreshProfiles();
+    notice(status==='succeeded'?(type==='subscription-select'?'Подписка выбрана. Серверы обновлены.':'Подписка обновлена. Туннель не прерывался.'):'Обновление не подтверждено. Проверь состояние; повтора нет.',status==='succeeded'?'good':'warn');return;
+   }
+   void readDiagnostics();
+   if(isMembership(type)){notice('Проверь обновлённый список подписок.','warn');return;}
+   notice(status==='succeeded'?'Результат подтверждён.':'Результат не подтверждён. Проверь состояние перед повтором.',status==='succeeded'?'good':'warn');
+  },'Проверка операции…');
+ },2000);
  doc.defaultView?.addEventListener('pagehide',()=>{dismiss();$('dashboard').hidden=true;});
  doc.defaultView?.addEventListener('pageshow',e=>{if(e.persisted)doc.defaultView.location.reload();});
- routingUi=routingFeatures.mountRoutingLibrary(doc,client,{notice,onBusyChange:syncControls,canLoad:()=>!busy,canEdit:()=>!busy&&observationStatus(client.snapshot)==='observed'&&can(client.snapshot,'config-propose'),openDraft:rules=>{if(busy||!can(client.snapshot,'config-propose'))return;draftBasis=JSON.stringify(client.snapshot.observed.exclusions);$('rule-draft').value=rules.join('\n');location.hash='routing/edit';$('propose-form').requestSubmit();}});
+ routingUi=routingFeatures.mountRoutingLibrary(doc,client,{notice,onBusyChange:syncControls,canLoad:()=>!busy&&!!client.snapshot&&!client.snapshot.readOnly&&observationStatus(client.snapshot)!=='pending',canEdit:()=>!busy&&observationStatus(client.snapshot)==='observed'&&can(client.snapshot,'config-propose'),openDraft:rules=>{if(busy||!can(client.snapshot,'config-propose'))return;draftBasis=JSON.stringify(client.snapshot.observed.exclusions);$('rule-draft').value=rules.join('\n');location.hash='routing/edit';$('propose-form').requestSubmit();}});
  render();void refresh();return ()=>{clearInterval(timer);clearInterval(latencyTimer);};
 }
 if(typeof document!=='undefined')mountOwnerUi(document);
@@ -773,14 +947,14 @@ function primary(parent,...nodes){const panel=el('div','primary-content');panel.
 function watch(node,fn,options){const observer=new MutationObserver(fn);observer.observe(node,options);fn();}
 const views={overview:'Подключение',inventory:'Серверы',subscriptions:'Подписки',routing:'Маршруты',capabilities:'Настройки'};
 const nested={'overview/history':'История замеров','subscriptions/manage':'Управление подписками','routing/edit':'Редактор правил','routing/review':'Проверка изменений','capabilities/client':'Параметры клиента','capabilities/releases':'Обслуживание','capabilities/diagnostics':'Диагностика'};
-const back=$('desk-back'),menu=$('desk-session'),hero=doc.querySelector('.channel');
+const back=$('desk-back'),menu=$('desk-session');
 const settings=el('div','settings-list');
 const clientCard=$('autostart').closest('article'),releaseCard=$('release-check').closest('article');
 clientCard.querySelector('h2').textContent='Поведение клиента';
 settings.append(link('capabilities/client','Параметры клиента'),link('capabilities/diagnostics','Диагностика'),link('capabilities/releases','Обслуживание'));
 primary('capabilities',settings);subpage('capabilities','capabilities/client',clientCard);subpage('capabilities','capabilities/releases',releaseCard);
 const operation=$('operation-status').closest('details');doc.querySelector('[data-route="overview/history"]').append(operation);
-watch($('power-state'),()=>{const state=$('power-state').textContent;hero.dataset.state=state==='Включено'?'on':state==='Выключено'?'off':'unknown';$('endpoint-caption').textContent=hero.dataset.state==='on'?'Текущий сервер':hero.dataset.state==='off'?'Выбранный сервер':'Сервер';},{childList:true});
+
 // One inventory instance: overview embeds it; old bookmarks still open its focused view.
 const catalog=$('inventory-title').closest('article'),inventory=$('inventory');catalog.classList.add('catalog');
 $('inventory-title').textContent='Серверы';const head=catalog.querySelector('.card-head');head.querySelector('h2').after($('inventory-count'));head.after($('inventory-profile'));
@@ -1049,7 +1223,7 @@ export function mountModeSettings({doc,$,client,locked,run,readDiagnostics,notic
  let opened=null,review=null,last=null;
  const same=(a,b)=>JSON.stringify(a)===JSON.stringify(b);
  const label=v=>v.mode==='tun'?'TUN':`Proxy · HTTP ${v.proxy.httpPort}, SOCKS5 ${v.proxy.socksPort} · 127.0.0.1`;
- function observed(){const s=client.snapshot,o=s?.observed;return client.sessionExpiresAt&&s.readOnly!==true&&['tun','proxy'].includes(o?.connectionMode)&&s.lastOperation?.status!=='pending'?o:null;}
+ function observed(){const s=client.snapshot,o=s?.observed;return client.sessionExpiresAt&&s?.readOnly!==true&&['tun','proxy'].includes(o?.connectionMode)&&s.lastOperation?.status!=='pending'?o:null;}
  const eligible=()=>{const o=observed();return !!o&&!o.running&&!o.autostart&&!o.pendingApply&&!o.retryPending;};
  function clear(){opened=null;review=null;id('editor').hidden=true;id('review-text').textContent='';}
  function desired(){
@@ -1102,7 +1276,7 @@ export function mountModeSettings({doc,$,client,locked,run,readDiagnostics,notic
    // Retire approval before any async work; never retry a write automatically.
    clear();const {settings}=await client.connectionModeSettings({type:'mode-select',value:{ticket:proposal.ticket,desired:proposal.to,confirmed:true}});
    if(settings.revision===source.revision||settings.applied!==null||!same(settings.desired,proposal.to))throw Error('Сохранение не подтверждено');
-   last=settings;await client.refresh();await readDiagnostics();
+   last=settings;await client.refresh();void readDiagnostics();
    if(client.snapshot?.observed?.catalogRevision!==settings.revision||client.snapshot?.observed?.running)throw Error('Нужна свежая проверка состояния');
    notice('Режим сохранён. Клиент остановлен.','good');
   },'Сохраняем…');

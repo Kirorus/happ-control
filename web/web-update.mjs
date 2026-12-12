@@ -140,7 +140,7 @@ export function createWebUpdateSelection({runtimeRoot,catalogDirectory}={}){
  return Object.freeze({observe:inspect,select});
 }
 function response(status,body){return {status,headers:{'cache-control':'no-store','content-type':'application/json','x-content-type-options':'nosniff'},body};}
-export function withWebUpdateApi({next,authorize,selection,cliSelection}={}){
+export function withWebUpdateApi({next,authorize,selection,cliSelection,controller}={}){
  if(typeof next!=='function'||typeof authorize!=='function')throw Error('Incomplete web update API');
  return async request=>{
   const cli=request.path==='/api/cli-update'||request.path==='/api/action'&&request.body?.action?.type==='cli-update-select';
@@ -151,8 +151,10 @@ export function withWebUpdateApi({next,authorize,selection,cliSelection}={}){
   if(get?request.body!==undefined:!exact(request.body,['revision','action'])||request.body.revision!==0)return response(400,{error:'Invalid request'});
   const updates=cli?cliSelection:selection;
   if(!updates)return response(404,{error:'Update selection not configured'});
-  const allowed=()=>authorize(request).ok===true;
+  const allowed=()=>authorize(request).ok===true&&(get||!(controller?.readOnly??controller?.snapshot()?.readOnly));
   try{
+   if(post&&controller?.prepareWrite&&!await controller.prepareWrite())return response(403,{error:'Read-only console'});
+   if(post&&!allowed())return response(authorize(request).ok?403:401,{error:'Access denied'});
    const result=get?updates.observe():updates.select(request.body.action,allowed);
    if(!allowed())return response(401,{error:'Access denied'});
    return response(get?200:202,result);

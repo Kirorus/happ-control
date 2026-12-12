@@ -89,7 +89,7 @@ export async function startFullRuntime({settingsPath,runtimeRoot,identityFetch,m
  const maintenanceDownloads={...createMaintenanceStage({runtimeRoot}),candidates:downloadCandidates};
  const webUpdates=webUpdateCatalog===undefined?undefined:createWebUpdateSelection({runtimeRoot,catalogDirectory:webUpdateCatalog});
  const cliUpdates=webUpdateCatalog===undefined||cliReleaseCatalog===undefined?undefined:createCliUpdateSelection({runtimeRoot,catalogDirectory:cliReleaseCatalog,webCatalogDirectory:webUpdateCatalog});
- const tunnelCheck=managedSocket===undefined?undefined:createTunnelCheck({observe:async()=>{
+ const tunnelCheck=managedSocket===undefined?undefined:createTunnelCheck({generation:()=>controller.readGeneration,observe:async()=>{
   const observed=(await controller.refresh()).observed;if(observed?.connectionMode!=='tun'||!observed.running)return null;
   const d=await diagnostics();return {running:observed.running,selected:observed.connectedNode,route:d.connectionMode?.applied?.mode==='tun'?d.routes?.internet?.dev:null};
  }});
@@ -98,8 +98,8 @@ export async function startFullRuntime({settingsPath,runtimeRoot,identityFetch,m
  if(settings.authMode==='local'){
   const {origin,localVerifier}=settings;
   const auth=createAuthBoundary({issuer:origin,origin,ownerSubject:'local-owner',verifyIdentity:createLocalIdentityVerifier({origin,localVerifier})});
-  const ownerApi=withMaintenanceApi({next:createOwnerApi({auth,...services}),authorize:auth.authorize,observe:maintenanceObserve,downloads:maintenanceDownloads});
-  server=createSecureTransport({origin,ownerApi:withWebUpdateApi({next:ownerApi,authorize:auth.authorize,selection:webUpdates,cliSelection:cliUpdates}),ownerConsole:true,loginFlow:{mode:'local',complete:auth.establishSession}});
+  const ownerApi=withMaintenanceApi({controller,next:createOwnerApi({auth,...services}),authorize:auth.authorize,observe:maintenanceObserve,downloads:maintenanceDownloads});
+  server=createSecureTransport({origin,ownerApi:withWebUpdateApi({controller,next:ownerApi,authorize:auth.authorize,selection:webUpdates,cliSelection:cliUpdates}),ownerConsole:true,loginFlow:{mode:'local',complete:auth.establishSession}});
  }else{
   const {composeOwnerTransport}=await import('./owner-transport.mjs');
   server=await composeOwnerTransport({...settings,...services,identityFetch});

@@ -29,9 +29,33 @@ const membershipOps=['subscription-add','subscription-remove'];
 const membershipCaps=o=>o?.membershipAvailable===true&&typeof o.catalogRevision==='string'&&o.catalogRevision.length===64&&/^[a-f0-9]{64}$/.test(o.catalogRevision)&&
  (o.running?Number.isSafeInteger(o.connectionProfile)&&o.connectionProfile>=1&&typeof o.connectedNode==='string':o.connectionProfile===null&&o.connectedNode===null&&o.connectedLabel===null&&!o.connectionPending)?[...caps,...membershipOps]:[...caps];
 const membershipExpected=({membershipAvailable,...raw})=>raw;
-const availableCaps=o=>{if(!o?.connectionMode)return membershipCaps(o);if(o.retryPending)return ['power'];if(o.pendingApply===true)return ['power',...(o.autostart?['autostart']:[]),...(o.running?['subscription-refresh']:[])];const out=['health-check'];if(o.selected!==null||o.running)out.push('power');if(o.selected!==null||o.autostart)out.push('autostart');if(o.serverIds.length)out.push('select');if(o.connectionMode==='tun')out.push('config-propose','config-apply');if(o.running&&o.pendingApply===false&&o.selectedProfile>0)out.push('subscription-refresh');if(!o.running){const membership=membershipCaps(o).includes('subscription-add');if(membership)out.push('subscription-add');if(o.selectedProfile>0){if(membership)out.push('subscription-remove');out.push('subscription-refresh');if(!o.autostart)out.push('subscription-select');}}return out;};
+const issues=new Set(['external','network-pending','policy-busy','recovery','launch-failed']);
+const locked=o=>o?.connectionIssue==='external'||o?.connectionIssue==='recovery';
+function availableCaps(o){
+ if(!o||locked(o))return [];
+ if(!o.connectionMode)return membershipCaps(o);
+ if(o.retryPending)return ['power'];
+ if(o.pendingApply===true)return ['power',...(o.autostart?['autostart']:[]),...(o.running?['subscription-refresh']:[])];
+ const out=['health-check'];
+ if(o.selected!==null||o.running)out.push('power');
+ if(o.selected!==null||o.autostart)out.push('autostart');
+ if(o.serverIds.length)out.push('select');
+ if(o.connectionMode==='tun')out.push('config-propose','config-apply');
+ if(o.running&&o.pendingApply===false&&o.selectedProfile>0)out.push('subscription-refresh');
+ if(!o.running){
+  const membership=membershipCaps(o).includes('subscription-add');
+  if(membership)out.push('subscription-add');
+  if(o.selectedProfile>0){
+   if(membership)out.push('subscription-remove');
+   out.push('subscription-refresh');
+   if(!o.autostart)out.push('subscription-select');
+  }
+ }
+ return out;
+}
 const validRules=v=>Array.isArray(v)&&v.length<=1024&&new Set(v).size===v.length&&v.every(x=>typeof x==='string'&&x.length>0&&x.length<=253&&!/[\s\x00-\x1f]/.test(x));
 function project(reply){
+ if(reply?.ok!==undefined&&reply.ok!==true)throw Error('Broker rejected');
  const o=reply?.observed;
  if(!o||typeof o.running!=='boolean'||typeof o.autostart!=='boolean'||typeof o.healthCheck!=='boolean'||!Array.isArray(o.serverIds)||o.serverIds.length>4096||!o.serverIds.every(x=>typeof x==='string'&&/^node-[1-9]\d{0,3}$/.test(x))||new Set(o.serverIds).size!==o.serverIds.length||!(o.selected===null||o.serverIds.includes(o.selected))||!validRules(o.exclusions))throw Error('Invalid broker observation');
  const result={running:o.running,autostart:o.autostart,healthCheck:o.healthCheck,selected:o.selected,serverIds:[...o.serverIds],exclusions:[...o.exclusions]};
@@ -44,6 +68,11 @@ function project(reply){
  if(Object.hasOwn(o,'retryPending')){
   if(o.retryPending!==true||!o.connectionMode||typeof o.pendingApply!=='boolean'||o.running||o.selected===null||reply.membershipAvailable!==false)throw Error('Invalid retry state');
   result.retryPending=true;
+ }
+ if(Object.hasOwn(o,'connectionIssue')){
+  if(!issues.has(o.connectionIssue)||o.running||Object.hasOwn(o,'retryPending')||
+     (locked(o)&&reply.membershipAvailable!==false))throw Error('Invalid connection state');
+  result.connectionIssue=o.connectionIssue;
  }
  if(Object.hasOwn(reply,'membershipAvailable')){
   if(typeof reply.membershipAvailable!=='boolean')throw Error('Invalid broker observation');
@@ -61,11 +90,47 @@ export function brokerRequest(request,authorize=()=>true,socketPath){if(typeof s
  sock.on('end',()=>{try{const result=JSON.parse(text);if(result.ok!==true)throw Error('Broker rejected');finish(null,result);}catch{finish(Error('Broker unavailable or rejected'));}});
 });}
 export function createLiveOwnerController(request=brokerRequest){
- let state={schema:1,revision:0,observed:null,lastKnownGood:null,proposal:null,lastOperation:null,readOnly:false,capabilities:[...caps]},tail=Promise.resolve();
- const snapshot=()=>{const copy=structuredClone(state),o=copy.observed;copy.capabilities=availableCaps(o);if(o)delete o.membershipAvailable;if(o){const inventory={servers:o.serverIds.map((id,i)=>{const label=o.serverLabels?.[i]??id;const m=/^(.*) · ([a-z0-9-]{1,40})$/.exec(label),name=m?.[1]??label;return {id,selector:i+1,name:name.trim()&&name.length<=120&&!/[<>]|:\/\/|[\p{Cf}\p{Cc}]/u.test(name)?name:id,protocol:m?m[2]:'unknown',supported:!!m};})};copy.serverRows=projectServerRows(inventory).map(r=>({...r,supported:null,latency:r.protocol==='unknown'?{kind:null,ms:null,at:null,status:'unknown',endToEndVerified:false}:r.latency}));}return copy;};const queue=fn=>{const result=tail.then(fn);tail=result.catch(()=>{});return result;};
- async function read(){try{return project(await request({op:'read'}));}catch{return null;}}
- function update(o){if(!same(o,state.observed)){state={...state,observed:o,proposal:null,revision:state.revision+1};}}
- return Object.freeze({snapshot,refresh:()=>state.lastOperation?.status==='pending'?Promise.resolve(snapshot()):queue(async()=>{if(state.lastOperation?.status!=='pending')update(await read());return snapshot();}),execute:(action,rev,authorize=()=>true)=>queue(async()=>{
+ let state={schema:1,revision:0,observed:null,lastKnownGood:null,proposal:null,lastOperation:null},tail=Promise.resolve();
+ let flight=null,generation=0,offline=false;
+ const invalidateReads=()=>{flight=null;generation++;};
+ const readOnly=()=>locked(state.observed)||(!state.observed&&state.revision>0&&state.lastOperation?.status!=='pending');
+ function snapshot(){
+  const copy=structuredClone(state),o=copy.observed;
+  copy.readOnly=readOnly();
+  copy.capabilities=availableCaps(o);
+  if(!o)return copy;
+  delete o.membershipAvailable;
+  const inventory={servers:o.serverIds.map((id,i)=>{
+   const label=o.serverLabels?.[i]??id;
+   const m=/^(.*) · ([a-z0-9-]{1,40})$/.exec(label),name=m?.[1]??label;
+   return {id,selector:i+1,name:name.trim()&&name.length<=120&&!/[<>]|:\/\/|[\p{Cf}\p{Cc}]/u.test(name)?name:id,protocol:m?m[2]:'unknown',supported:!!m};
+  })};
+  copy.serverRows=projectServerRows(inventory).map(r=>({...r,supported:null,latency:r.protocol==='unknown'?{kind:null,ms:null,at:null,status:'unknown',endToEndVerified:false}:r.latency}));
+  return copy;
+ }
+ const queue=fn=>{const result=tail.then(fn);tail=result.catch(()=>{});return result;};
+ async function read(){
+  offline=false;
+  try{return project(await request({op:'read'}));}
+  catch(e){offline=e?.code==='ENOENT';return null;}
+ }
+ function update(o){if(!same(o,state.observed))state={...state,observed:o,proposal:null,revision:state.revision+1};}
+ // Share only the in-flight broker sample. Keep each caller's projection private.
+ function refresh(scope){
+  if(state.lastOperation?.status==='pending')return Promise.resolve(snapshot());
+  if(flight&&flight.scope===scope)return flight.result.then(s=>structuredClone(s));
+  const result=queue(async()=>{
+   try{
+    if(state.lastOperation?.status!=='pending')update(await read());
+    return snapshot();
+   }finally{if(flight?.result===result)flight=null;}
+  });
+  flight={scope,result};return result;
+ }
+ function execute(action,rev,authorize=()=>true){
+  // Split the queue at submission, not when a deferred writer finally runs.
+  invalidateReads();
+  return queue(async()=>{
   if(rev!==state.revision)throw Error('Stale revision');
   if(!action||Object.keys(action).length!==2||!availableCaps(state.observed).includes(action.type)||!state.observed||state.lastOperation?.status==='pending')throw Error('Operation rejected');
   const before=await read();if(!same(before,state.observed)){update(before);throw Error('Observation changed; reload revision');}
@@ -106,6 +171,7 @@ export function createLiveOwnerController(request=brokerRequest){
    const stagedPower=type==='power'&&before.connectionMode&&before.pendingApply!==undefined;
    const verifiedStage=!stagedRefresh||(result?.pendingApply===before.running&&['connectionProfile','connectedNode','connectedLabel','connectionPending'].every(k=>result[k]===before[k]));
    const expected={...before,[key]:value};if(before.retryPending)delete expected.retryPending;
+   if(type==='power'&&value===true)delete expected.connectionIssue;
    const verifiedPower=!stagedPower||(result?.pendingApply===(value&&!before.running?false:before.pendingApply)&&(!value||result.connectedNode===result.selected||before.running)&&(!value?result.connectedNode===null:true));
    const success=verifiedStage&&verifiedPower&&(['subscription-refresh','subscription-select'].includes(type)?result!==null&&result.running===before.running&&result.catalogRevision!==before.catalogRevision&&(type!=='subscription-select'||result.selectedProfile===value.number):same(comparable(result),comparable(expected))&&(type!=='select'||!result.connectionPending));
    state={...state,observed:result,lastKnownGood:success?{exclusions:result.exclusions}:state.lastKnownGood,lastOperation:{...state.lastOperation,status:!result?'unknown':success?'succeeded':'failed'}};
@@ -113,5 +179,20 @@ export function createLiveOwnerController(request=brokerRequest){
   };
   if(type==='autostart')return complete();
   void complete();return snapshot();
- })});
+  });
+ }
+ // Auxiliary writers (mode, routing and updates) do not call execute().
+ // Give them a fresh preflight too, never an older in-flight panel read.
+ async function prepareWrite(revision,{libraryOnly=false}={}){
+  if(readOnly()||state.lastOperation?.status==='pending')return false;
+  const s=await refresh(Symbol());
+  // A standalone routing library can be populated before the first socket
+  // exists. A malformed sample or loss of a known broker is not that case.
+  return (!!s.observed||(libraryOnly&&offline&&s.revision===0))&&!s.readOnly&&s.lastOperation?.status!=='pending'&&
+   (revision===undefined||s.revision===revision)&&s.revision===state.revision;
+ }
+ return Object.freeze({snapshot,refresh,execute,invalidateReads,prepareWrite,
+  get readGeneration(){return `${generation}:${state.revision}:${state.lastOperation?.status}`;},
+  get readOnly(){return readOnly()||state.lastOperation?.status==='pending';}
+ });
 }

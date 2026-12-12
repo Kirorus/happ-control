@@ -10,14 +10,28 @@ const validDigest=v=>typeof v==='string'&&/^[a-f0-9]{64}$/.test(v);
 function exactBody(b){return b!==null&&typeof b==='object'&&!Array.isArray(b)&&Object.getPrototypeOf(b)===Object.prototype&&Reflect.ownKeys(b).length===2&&Object.hasOwn(b,'revision')&&Object.hasOwn(b,'action')&&Number.isSafeInteger(b.revision)&&b.revision>=0;}
 export function createOwnerApi({auth,modeSettings,controller,diagnostics,releaseCheck,releasePrepare,tunnelCheck,subscriptionFixture,serverPing,routingLibrary}){
  if(typeof auth?.authorize!=='function'||typeof auth?.logout!=='function'||typeof controller?.execute!=='function'||typeof controller?.snapshot!=='function')throw Error('Incomplete API dependencies');
+ let sample=null,sessionToken;
+ function diagnosticSample(){
+  const generation=controller.readGeneration??controller.snapshot()?.revision;
+  if(!sample||sample.generation!==generation){
+   const result=Promise.resolve().then(()=>diagnostics()).finally(()=>{if(sample?.result===result)sample=null;});
+   sample={generation,result};
+  }
+  return sample.result;
+ }
+ const writable=()=>!(controller.readOnly??controller.snapshot()?.readOnly);
  return async function handle(request){
   const authorization=auth.authorize(request);if(!authorization.ok)return error(authorization.status,'Access denied');
+  if(sessionToken!==authorization.csrfToken){
+   sessionToken=authorization.csrfToken;sample=null;controller.invalidateReads?.();
+  }
   const {method,path,body}=request;
   if(path==='/api/routing-library'||path==='/api/routing-refresh'){
    if(method!==(path==='/api/routing-library'?'GET':'POST'))return error(405,'Method not allowed');
    if(body!==undefined)return error(400,'Body not allowed');
-   if(!routingLibrary||controller.snapshot()?.readOnly===true)return error(404,'Routing library not configured');
-   try{const authorized=()=>auth.authorize(request).ok===true;const result=await (path==='/api/routing-library'?routingLibrary.observe(authorized):routingLibrary.refresh(authorized));if(!authorized())return error(401,'Access denied');return response(200,result);}catch(e){return error([400,401,409].includes(e?.status)?e.status:503,'Routing library unavailable');}
+   if(!routingLibrary)return error(404,'Routing library not configured');
+   if(!writable()||(method==='POST'&&controller.prepareWrite&&!await controller.prepareWrite(undefined,{libraryOnly:true})))return error(403,'Read-only console');
+   try{const authorized=()=>auth.authorize(request).ok===true&&writable();const result=await (path==='/api/routing-library'?routingLibrary.observe(authorized):routingLibrary.refresh(authorized));if(!authorized())return error(401,'Access denied');return response(200,result);}catch(e){return error([400,401,409].includes(e?.status)?e.status:503,'Routing library unavailable');}
   }
   if(path==='/api/subscription-fixture'){
    if(method!=='GET')return error(405,'Method not allowed');
@@ -27,8 +41,8 @@ export function createOwnerApi({auth,modeSettings,controller,diagnostics,release
   if(path==='/api/server-ping'||path==='/api/server-ping-status'){
    if(method!=='POST')return error(405,'Method not allowed');
    if(body!==undefined)return error(400,'Body not allowed');
-   if(typeof serverPing!=='function'||controller.snapshot()?.readOnly===true)return error(404,'Server latency not configured');
-   try{const r=await serverPing(path==='/api/server-ping'?'start':'status',()=>auth.authorize(request).ok===true);if(!auth.authorize(request).ok)return error(401,'Access denied');return response(200,r);}catch{return error(503,'Server latency unavailable');}
+   if(typeof serverPing!=='function'||!writable())return error(404,'Server latency not configured');
+   try{const r=await serverPing(path==='/api/server-ping'?'start':'status',()=>auth.authorize(request).ok===true&&writable());if(!auth.authorize(request).ok)return error(401,'Access denied');return response(200,r);}catch{return error(503,'Server latency unavailable');}
   }
   if(path==='/api/tunnel-check'){
    if(method!=='POST')return error(405,'Method not allowed');
@@ -44,7 +58,7 @@ export function createOwnerApi({auth,modeSettings,controller,diagnostics,release
    if(method!=='GET')return error(405,'Method not allowed');
    if(body!==undefined)return error(400,'Body not allowed');
    if(typeof diagnostics!=='function')return error(404,'Diagnostics not configured');
-   try{const d=projectDiagnostics(await diagnostics());if(!auth.authorize(request).ok)return error(401,'Access denied');
+   try{const d=projectDiagnostics(await diagnosticSample());if(!auth.authorize(request).ok)return error(401,'Access denied');
     const endpoint=p=>p?{listener:p.listener,https:p.https}:null;
     return response(200,{sampledAt:d.sampledAt,running:d.happ.running,autostart:d.happ.autostart,mode:d.connectionMode?.applied?.mode??null,desired:d.connectionMode?.desired?.mode??null,routeReady:d.connectionMode?.applied?.mode==='tun'&&d.routes.internet?d.routes.internet.dev==='thapp':null,proxy:d.proxyHealth?{process:d.proxyHealth.process,routingUnchanged:d.proxyHealth.routingUnchanged??null,http:endpoint(d.proxyHealth.http),socks:endpoint(d.proxyHealth.socks)}:null});
    }catch{return error(503,'Health unavailable');}
@@ -52,11 +66,11 @@ export function createOwnerApi({auth,modeSettings,controller,diagnostics,release
   if(path==='/api/diagnostics'){
    if(method!=='GET')return error(405,'Method not allowed');
    if(typeof diagnostics!=='function')return error(404,'Diagnostics not configured');
-   try{const result=projectDiagnostics(await diagnostics());if(!auth.authorize(request).ok)return error(401,'Access denied');return response(200,result);}catch{return error(503,'Diagnostics unavailable');}
+   try{const result=projectDiagnostics(await diagnosticSample());if(!auth.authorize(request).ok)return error(401,'Access denied');return response(200,result);}catch{return error(503,'Diagnostics unavailable');}
   }
   if(path==='/api/control'){
    if(method!=='GET')return error(405,'Method not allowed');
-   try{const state=typeof controller.refresh==='function'&&controller.snapshot()?.capabilities?await controller.refresh():controller.snapshot();if(!auth.authorize(request).ok)return error(401,'Access denied');return response(200,subscriptionFixture&&state?.readOnly!==true?{...state,subscriptionFixtureAvailable:true}:state);}catch{return error(503,'Controller unavailable');}
+   try{const state=typeof controller.refresh==='function'&&(controller.readGeneration!==undefined||controller.snapshot()?.capabilities)?await controller.refresh():controller.snapshot();if(!auth.authorize(request).ok)return error(401,'Access denied');return response(200,subscriptionFixture&&state?.readOnly!==true?{...state,subscriptionFixtureAvailable:true}:state);}catch{return error(503,'Controller unavailable');}
   }
   if(path==='/api/session'){
    if(method!=='GET')return error(405,'Method not allowed');
@@ -64,25 +78,32 @@ export function createOwnerApi({auth,modeSettings,controller,diagnostics,release
   }
   if(path==='/api/logout'){
    if(method!=='POST')return error(405,'Method not allowed');
-   const result=auth.logout(request);return result.ok?response(200,{ok:true},{'set-cookie':result.setCookie}):error(result.status,'Access denied');
+   const result=auth.logout(request);
+   if(result.ok){sessionToken=undefined;sample=null;controller.invalidateReads?.();}
+   return result.ok?response(200,{ok:true},{'set-cookie':result.setCookie}):error(result.status,'Access denied');
   }
   if(path==='/api/action'){
    if(method!=='POST')return error(405,'Method not allowed');
-   if(controller.snapshot()?.readOnly===true)return error(403,'Read-only console');
+   const snapshot=controller.snapshot();
+   if(snapshot?.readOnly===true)return error(403,'Read-only console');
    if(!exactBody(body))return error(400,'Invalid operation');
+   if(snapshot?.lastOperation?.status==='pending')return error(409,'State changed; reload');
    if(modeSettingsContract.types.includes(body.action?.type)){
     if(typeof modeSettings!=='function')return error(404,'Mode settings not configured');
     let req;try{req=modeSettingsContract.request(body.action);}catch{return error(400,'Invalid mode settings request');}
-    const snapshot=controller.snapshot();
-    if(snapshot?.revision!==body.revision||snapshot?.lastOperation?.status==='pending')return error(409,'State changed; reload');
-    const authorized=()=>auth.authorize(request).ok===true;
+    if(snapshot?.revision!==body.revision)return error(409,'State changed; reload');
+    if(controller.prepareWrite&&!await controller.prepareWrite(body.revision))return error(409,'State changed; reload');
+    const authorized=()=>auth.authorize(request).ok===true&&writable()&&controller.snapshot()?.revision===body.revision;
     if(!authorized())return error(401,'Access denied');
+    if(req.op==='mode-select')controller.invalidateReads?.();
     try{const reply=await modeSettings(req,authorized);if(!authorized())return error(401,'Access denied');return response(200,modeSettingsContract.result(reply,req));}
     catch{return error(!authorized()?401:503,!authorized()?'Access denied':'Mode settings rejected or unavailable; reload before retrying');}
+    finally{if(req.op==='mode-select')controller.invalidateReads?.();}
    }
    if(['routing-library-put','routing-library-remove','routing-library-draft'].includes(body.action?.type)){
     if(!routingLibrary)return error(404,'Routing library not configured');
-    try{const authorized=()=>auth.authorize(request).ok===true;const result=await routingLibrary.edit(body.action,authorized);if(!authorized())return error(401,'Access denied');return response(200,result);}catch(e){return error([400,401,409].includes(e?.status)?e.status:503,'Routing library unavailable');}
+    if(snapshot?.revision!==body.revision||(controller.prepareWrite&&!await controller.prepareWrite(body.revision,{libraryOnly:true})))return error(409,'State changed; reload');
+    try{const authorized=()=>auth.authorize(request).ok===true&&writable()&&controller.snapshot()?.revision===body.revision;const result=await routingLibrary.edit(body.action,authorized);if(!authorized())return error(401,'Access denied');return response(200,result);}catch(e){return error([400,401,409].includes(e?.status)?e.status:503,'Routing library unavailable');}
    }
    if(['subscription-prepare','subscription-publish','subscription-rollback'].includes(body.action?.type)){
     if(!subscriptionFixture)return error(404,'Subscription fixture not configured');
@@ -96,10 +117,10 @@ export function createOwnerApi({auth,modeSettings,controller,diagnostics,release
     const a=body.action;
     if(Object.getPrototypeOf(a)!==Object.prototype||Reflect.ownKeys(a).length!==2||typeof a.version!=='string'||!/^v(?:0|[1-9]\d{0,5})\.(?:0|[1-9]\d{0,5})\.(?:0|[1-9]\d{0,5})$/.test(a.version))return error(400,'Invalid release preparation');
     if(typeof releasePrepare!=='function')return error(404,'Release preparation not configured');
-    if(controller.snapshot()?.revision!==body.revision)return error(409,'State changed; reload');
+    if(snapshot?.revision!==body.revision)return error(409,'State changed; reload');
     try{const r=await releasePrepare(a.version);if(!auth.authorize(request).ok)return error(401,'Access denied');if(r.version!==a.version||r.integrityVerified!==true||r.authenticityVerified!==false||r.applied!==false||!validDigest(r.sha256)||!validDigest(r.binarySha256))return error(503,'Release preparation unavailable');return response(200,{version:r.version,sha256:r.sha256,binarySha256:r.binarySha256,integrityVerified:true,authenticityVerified:false,applied:false});}catch{return error(503,'Release preparation unavailable');}
    }
-   const caps=controller.snapshot()?.capabilities;
+   const caps=snapshot?.capabilities;
    if(Array.isArray(caps)&&!caps.includes(body.action?.type))return error(403,'Operation not available');
    try{
     const state=await controller.execute(body.action,body.revision,()=>auth.authorize(request).ok===true);

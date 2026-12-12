@@ -14,8 +14,8 @@ export async function composeOwnerTransport({origin,modeSettings,issuer,clientId
  const oidc=await createOidcLogin({issuer,clientId,clientSecret,redirectUri,fetch:identityFetch});
  const auth=createAuthBoundary({issuer,origin,ownerSubject,verifyIdentity:oidc.verifyIdentity});
  const ownerApi=createOwnerApi({auth,modeSettings,controller,diagnostics,releaseCheck,releasePrepare,tunnelCheck,subscriptionFixture,serverPing,routingLibrary});
- const api=maintenanceObserve===undefined?ownerApi:withMaintenanceApi({next:ownerApi,authorize:auth.authorize,observe:maintenanceObserve,downloads:maintenanceDownloads});
- return createSecureTransport({origin,ownerApi:withWebUpdateApi({next:api,authorize:auth.authorize,selection:webUpdates,cliSelection:cliUpdates}),ownerConsole:true,loginFlow:{
+ const api=maintenanceObserve===undefined?ownerApi:withMaintenanceApi({controller,next:ownerApi,authorize:auth.authorize,observe:maintenanceObserve,downloads:maintenanceDownloads});
+ return createSecureTransport({origin,ownerApi:withWebUpdateApi({controller,next:api,authorize:auth.authorize,selection:webUpdates,cliSelection:cliUpdates}),ownerConsole:true,loginFlow:{
   begin:()=>oidc.startLogin(),
   complete:({callbackUrl,query,cookie})=>{
    if(callbackUrl!==redirectUri||typeof query!=='string')throw Error('Invalid callback');
