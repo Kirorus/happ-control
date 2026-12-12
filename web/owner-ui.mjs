@@ -522,7 +522,7 @@ export function mountOwnerUi(doc,client=createOwnerClient()){
   const auto=w?.automatic===true,cliAuto=c?.automatic===true;
   const changing=!!w?.pending||!!c?.pending||!!webAccepted||!!cliAccepted;
   const current=client.snapshot?.observed;
-  const availableCli=c?.available?.[0],cliStopped=current?.running===false&&current?.autostart===false;
+  const availableCli=c?.available?.[0],cliStopped=current?.running===false&&current?.autostart===false&&!current?.retryPending;
   $('maintenance-control-stage').hidden=true;$('maintenance-control-stage').disabled=true;
   $('web-update-activate').hidden=false;$('web-update-activate').disabled=!ready||!auto||changing||!approved.length;
   $('web-update-target').disabled=!ready||!auto||changing||!approved.length;
@@ -576,7 +576,7 @@ export function mountOwnerUi(doc,client=createOwnerClient()){
  }
  function submitCliUpdate(){
   const r=cliUpdateReport,target=r?.available?.[0],o=client.snapshot?.observed;
-  if(!r?.automatic||!target||r.pending||webUpdateReport?.pending||r.lastResult?.outcome==='unknown'||o?.running!==false||o?.autostart!==false||busy||routingUi?.busy)return;
+  if(!r?.automatic||!target||r.pending||webUpdateReport?.pending||r.lastResult?.outcome==='unknown'||o?.running!==false||o?.autostart!==false||o?.retryPending||busy||routingUi?.busy)return;
   if(!doc.defaultView.confirm(`Обновить happ-cli: ${r.selected.version} → ${target.version}? Подключение останется выключенным.`))return;
   return run(async()=>{const receipt=await client.cliUpdate({type:'cli-update-select',catalogRevision:r.catalogRevision,target});cliAccepted=receipt.request;cliUpdateReport={...r,pending:receipt.request};notice('Обновление…');scheduleUpdatePoll(true);},'Запуск обновления…');
  }
@@ -658,12 +658,12 @@ export function mountOwnerUi(doc,client=createOwnerClient()){
   text('revision',s?.readOnly===true?'Только чтение':s?`REV ${s.revision}`:'REV —');text('loaded',s?.readOnly===true?'Управление отключено':s&&loadedAt?`Получено ${formatTime(loadedAt)} · ${Array.isArray(s.capabilities)?'состояние хоста':'снимок'}`:'Снимок не получен');
   const mode=observationStatus(s);text('observation',({observed:'Снимок доступен',pending:'Операция выполняется',unknown:'Состояние неизвестно',unavailable:'Снимок недоступен'})[mode]);$('observation').dataset.tone=mode==='observed'?'good':mode==='unavailable'?'neutral':'warn';
   $('observation-help').hidden=mode==='observed';text('observation-help',mode==='pending'?'Действия заблокированы до завершения операции. Обнови позже.':Array.isArray(s?.capabilities)?'Действия заблокированы: нет данных хоста.':'Действия заблокированы: нет нового наблюдения. Обновление читает снимок, не опрашивает хост.');
-  text('power-state',boolLabel(o?.running));
-  text('power',o?.running?'Выключить':'Включить');text('autostart',o?.autostart?'Выключить':'Включить');text('health',o?.healthCheck?'Выключить':'Включить');
+  text('power-state',o?.retryPending?'Ожидание повтора':boolLabel(o?.running));
+  text('power',o?.retryPending?'Отменить повтор':o?.running?'Выключить':'Включить');text('autostart',o?.autostart?'Выключить':'Включить');text('health',o?.healthCheck?'Выключить':'Включить');
   text('autostart-state',boolLabel(o?.autostart));text('health-state',boolLabel(o?.healthCheck));
   if(Array.isArray(s?.capabilities)&&!can(s,'health-check'))text('health-state','Не проверяется');
   if(s?.readOnly===true&&diagnostic){text('power-state',boolLabel(diagnostic.happ?.running));text('autostart-state',boolLabel(diagnostic.happ?.autostart));text('observation','Диагностика хоста');$('observation').dataset.tone='neutral';text('observation-help','Только чтение: управление отключено.');}
-  for(const [id,key] of [['power','running'],['autostart','autostart'],['health','healthCheck']])$(id).setAttribute('aria-label',`${labels[id==='health'?'health-check':id]}: ${boolLabel(o?.[key])}. ${o?.[key]?'Выключить':'Включить'}`);
+  for(const [id,key] of [['power','running'],['autostart','autostart'],['health','healthCheck']])$(id).setAttribute('aria-label',id==='power'&&o?.retryPending?'Отменить повтор подключения':`${labels[id==='health'?'health-check':id]}: ${boolLabel(o?.[key])}. ${o?.[key]?'Выключить':'Включить'}`);
   renderServers(o,true);
   renderList('observed-rules',o?.exclusions??[],Array.isArray(s?.capabilities)&&!can(s,'config-apply')?'Управление правилами недоступно':o?'Нет правил':'Наблюдение недоступно');const basis=o&&JSON.stringify(o.exclusions);if(basis!==draftBasis){draftBasis=basis;$('rule-draft').value=o?.exclusions.join('\n')??'';}
   const baseline=s?.lastKnownGood;text('baseline-count',baseline?`${baseline.exclusions.length} правил`:'Нет проверенной версии');renderList('baseline-rules',baseline?.exclusions??[],baseline?'Пустой список':'База неизвестна');
@@ -705,7 +705,7 @@ export function mountOwnerUi(doc,client=createOwnerClient()){
   if(diff){showDiff('confirm',diff[0],diff[1]);renderList('confirm-list',diff[1]);}else renderList('confirm-list',[]);
   dialog.showModal();$('cancel-confirm').focus();
  }
- const toggle=(id,key,type)=>$(id).addEventListener('click',()=>{const o=client.snapshot?.observed;if(!o)return;const value=!o[key];ask({type,value},`${value?'Включить':'Выключить'}: ${labels[type]}?`,`${boolLabel(o[key])} → ${boolLabel(value)}${type==='power'?'. Может изменить сеть хоста.':''}`);});
+ const toggle=(id,key,type)=>$(id).addEventListener('click',()=>{const o=client.snapshot?.observed;if(!o)return;if(type==='power'&&o.retryPending)return ask({type,value:false},'Отменить повтор подключения?','Клиент останется остановлен. Автозапуск при загрузке не изменится.');const value=!o[key];ask({type,value},`${value?'Включить':'Выключить'}: ${labels[type]}?`,`${boolLabel(o[key])} → ${boolLabel(value)}${type==='power'?'. Может изменить сеть хоста.':''}`);});
  toggle('power','running','power');toggle('autostart','autostart','autostart');toggle('health','healthCheck','health-check');
  $('refresh').addEventListener('click',()=>{fixtureState=null;refresh();});$('node-select').addEventListener('change',syncControls);
  for(const id of ['fixture-profile','fixture-selector'])$(id).addEventListener('change',syncControls);
@@ -1050,7 +1050,7 @@ export function mountModeSettings({doc,$,client,locked,run,readDiagnostics,notic
  const same=(a,b)=>JSON.stringify(a)===JSON.stringify(b);
  const label=v=>v.mode==='tun'?'TUN':`Proxy · HTTP ${v.proxy.httpPort}, SOCKS5 ${v.proxy.socksPort} · 127.0.0.1`;
  function observed(){const s=client.snapshot,o=s?.observed;return client.sessionExpiresAt&&s.readOnly!==true&&['tun','proxy'].includes(o?.connectionMode)&&s.lastOperation?.status!=='pending'?o:null;}
- const eligible=()=>{const o=observed();return !!o&&!o.running&&!o.autostart&&!o.pendingApply;};
+ const eligible=()=>{const o=observed();return !!o&&!o.running&&!o.autostart&&!o.pendingApply&&!o.retryPending;};
  function clear(){opened=null;review=null;id('editor').hidden=true;id('review-text').textContent='';}
  function desired(){
   const mode=id('target').value;
@@ -1064,7 +1064,7 @@ export function mountModeSettings({doc,$,client,locked,run,readDiagnostics,notic
   if(!o||last?.revision!==o.catalogRevision)last=null;
   if(opened&&(!ready||opened.revision!==o.catalogRevision||opened.desired.mode!==o.connectionMode))clear();
   id('change').hidden=!o;id('change').disabled=!ready||busy;
-  id('note').textContent=o?(ready?'':o.pendingApply?'Сначала примени список при следующем запуске.':o.running?'Останови клиент и автозапуск.':'Отключи автозапуск.'):'Режим недоступен';
+  id('note').textContent=o?(ready?'':o.retryPending?'Сначала отмени повтор подключения.':o.pendingApply?'Сначала примени список при следующем запуске.':o.running?'Останови клиент и автозапуск.':'Отключи автозапуск.'):'Режим недоступен';
   id('editor').hidden=!opened;id('ports').hidden=id('target').value!=='proxy';
   for(const k of ['target','http-port','socks-port','cancel'])id(k).disabled=!opened||!ready||busy;
   const v=opened?valid():null;

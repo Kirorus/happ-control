@@ -29,7 +29,7 @@ const membershipOps=['subscription-add','subscription-remove'];
 const membershipCaps=o=>o?.membershipAvailable===true&&typeof o.catalogRevision==='string'&&o.catalogRevision.length===64&&/^[a-f0-9]{64}$/.test(o.catalogRevision)&&
  (o.running?Number.isSafeInteger(o.connectionProfile)&&o.connectionProfile>=1&&typeof o.connectedNode==='string':o.connectionProfile===null&&o.connectedNode===null&&o.connectedLabel===null&&!o.connectionPending)?[...caps,...membershipOps]:[...caps];
 const membershipExpected=({membershipAvailable,...raw})=>raw;
-const availableCaps=o=>{if(!o?.connectionMode)return membershipCaps(o);if(o.pendingApply===true)return ['power',...(o.autostart?['autostart']:[]),...(o.running?['subscription-refresh']:[])];const out=['health-check'];if(o.selected!==null||o.running)out.push('power');if(o.selected!==null||o.autostart)out.push('autostart');if(o.serverIds.length)out.push('select');if(o.connectionMode==='tun')out.push('config-propose','config-apply');if(o.running&&o.pendingApply===false&&o.selectedProfile>0)out.push('subscription-refresh');if(!o.running){const membership=membershipCaps(o).includes('subscription-add');if(membership)out.push('subscription-add');if(o.selectedProfile>0){if(membership)out.push('subscription-remove');out.push('subscription-refresh');if(!o.autostart)out.push('subscription-select');}}return out;};
+const availableCaps=o=>{if(!o?.connectionMode)return membershipCaps(o);if(o.retryPending)return ['power'];if(o.pendingApply===true)return ['power',...(o.autostart?['autostart']:[]),...(o.running?['subscription-refresh']:[])];const out=['health-check'];if(o.selected!==null||o.running)out.push('power');if(o.selected!==null||o.autostart)out.push('autostart');if(o.serverIds.length)out.push('select');if(o.connectionMode==='tun')out.push('config-propose','config-apply');if(o.running&&o.pendingApply===false&&o.selectedProfile>0)out.push('subscription-refresh');if(!o.running){const membership=membershipCaps(o).includes('subscription-add');if(membership)out.push('subscription-add');if(o.selectedProfile>0){if(membership)out.push('subscription-remove');out.push('subscription-refresh');if(!o.autostart)out.push('subscription-select');}}return out;};
 const validRules=v=>Array.isArray(v)&&v.length<=1024&&new Set(v).size===v.length&&v.every(x=>typeof x==='string'&&x.length>0&&x.length<=253&&!/[\s\x00-\x1f]/.test(x));
 function project(reply){
  const o=reply?.observed;
@@ -41,6 +41,10 @@ function project(reply){
  if(o.connectionMode!==undefined){if(!['tun','proxy'].includes(o.connectionMode))throw Error('Invalid mode');result.connectionMode=o.connectionMode;}
  Object.assign(result,{selectedProfile:o.selectedProfile,connectionProfile:o.connectionProfile,connectedNode:o.connectedNode,connectedLabel:o.connectedLabel,connectionPending:o.connectionPending});
  if(Object.hasOwn(o,'pendingApply')){if(!o.connectionMode||typeof o.pendingApply!=='boolean'||o.connectionPending||(o.pendingApply&&o.selected===null)||(o.running?(o.connectionProfile!==o.selectedProfile||o.connectedNode===null||o.connectedLabel===null||(!o.pendingApply&&o.connectedNode!==o.selected)):(o.connectionProfile!==null||o.connectedNode!==null||o.connectedLabel!==null)))throw Error('Invalid staged catalog observation');result.pendingApply=o.pendingApply;}
+ if(Object.hasOwn(o,'retryPending')){
+  if(o.retryPending!==true||!o.connectionMode||typeof o.pendingApply!=='boolean'||o.running||o.selected===null||reply.membershipAvailable!==false)throw Error('Invalid retry state');
+  result.retryPending=true;
+ }
  if(Object.hasOwn(reply,'membershipAvailable')){
   if(typeof reply.membershipAvailable!=='boolean')throw Error('Invalid broker observation');
   result.membershipAvailable=reply.membershipAvailable;
@@ -66,6 +70,7 @@ export function createLiveOwnerController(request=brokerRequest){
   if(!action||Object.keys(action).length!==2||!availableCaps(state.observed).includes(action.type)||!state.observed||state.lastOperation?.status==='pending')throw Error('Operation rejected');
   const before=await read();if(!same(before,state.observed)){update(before);throw Error('Observation changed; reload revision');}
   if(authorize()!==true)throw Error('Operation rejected');
+  if(before.retryPending&&(action.type!=='power'||action.value!==false))throw Error('Cancel retry first');
   const type=action.type,revision=state.revision+1;
   if(membershipOps.includes(type)){
    const value=membershipValue(action,before),desired=type==='subscription-add'?'add':String(value.number);
@@ -100,8 +105,9 @@ export function createLiveOwnerController(request=brokerRequest){
    const stagedRefresh=type==='subscription-refresh'&&before.connectionMode&&before.pendingApply!==undefined;
    const stagedPower=type==='power'&&before.connectionMode&&before.pendingApply!==undefined;
    const verifiedStage=!stagedRefresh||(result?.pendingApply===before.running&&['connectionProfile','connectedNode','connectedLabel','connectionPending'].every(k=>result[k]===before[k]));
+   const expected={...before,[key]:value};if(before.retryPending)delete expected.retryPending;
    const verifiedPower=!stagedPower||(result?.pendingApply===(value&&!before.running?false:before.pendingApply)&&(!value||result.connectedNode===result.selected||before.running)&&(!value?result.connectedNode===null:true));
-   const success=verifiedStage&&verifiedPower&&(['subscription-refresh','subscription-select'].includes(type)?result!==null&&result.running===before.running&&result.catalogRevision!==before.catalogRevision&&(type!=='subscription-select'||result.selectedProfile===value.number):same(comparable(result),comparable({...before,[key]:value}))&&(type!=='select'||!result.connectionPending));
+   const success=verifiedStage&&verifiedPower&&(['subscription-refresh','subscription-select'].includes(type)?result!==null&&result.running===before.running&&result.catalogRevision!==before.catalogRevision&&(type!=='subscription-select'||result.selectedProfile===value.number):same(comparable(result),comparable(expected))&&(type!=='select'||!result.connectionPending));
    state={...state,observed:result,lastKnownGood:success?{exclusions:result.exclusions}:state.lastKnownGood,lastOperation:{...state.lastOperation,status:!result?'unknown':success?'succeeded':'failed'}};
    return snapshot();
   };
