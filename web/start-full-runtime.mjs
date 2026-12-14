@@ -89,10 +89,26 @@ export async function startFullRuntime({settingsPath,runtimeRoot,identityFetch,m
  const maintenanceDownloads={...createMaintenanceStage({runtimeRoot}),candidates:downloadCandidates};
  const webUpdates=webUpdateCatalog===undefined?undefined:createWebUpdateSelection({runtimeRoot,catalogDirectory:webUpdateCatalog});
  const cliUpdates=webUpdateCatalog===undefined||cliReleaseCatalog===undefined?undefined:createCliUpdateSelection({runtimeRoot,catalogDirectory:cliReleaseCatalog,webCatalogDirectory:webUpdateCatalog});
- const tunnelCheck=managedSocket===undefined?undefined:createTunnelCheck({generation:()=>controller.readGeneration,observe:async()=>{
+ const legacyCheck=managedSocket===undefined?undefined:createTunnelCheck({generation:()=>controller.readGeneration,observe:async()=>{
   const observed=(await controller.refresh()).observed;if(observed?.connectionMode!=='tun'||!observed.running)return null;
   const d=await diagnostics();return {running:observed.running,selected:observed.connectedNode,route:d.connectionMode?.applied?.mode==='tun'?d.routes?.internet?.dev:null};
  }});
+ let sample=null;
+ const tunnelCheck=managedSocket===undefined?undefined:async()=>{
+  const o=controller.snapshot().observed;
+  if(!o?.profileNavigation)return legacyCheck();
+  if(!o.running||o.connectionMode!=='tun')throw Error('Not connected');
+  const ticket=o.catalogRevision;
+  if(sample?.ticket===ticket&&Date.now()-sample.at<10000)return sample.task;
+  const task=(async()=>{
+   const result=await request({op:'tun-check',ticket});
+   if(result.ticket!==ticket||controller.snapshot().observed?.catalogRevision!==ticket)throw Error('Connection changed');
+   const ok=Number.isSafeInteger(result.ms)&&result.ms>=0;
+   return {kind:'https-204',ticket,selected:o.connectedNode,status:ok?'measured':'unknown',ms:ok?result.ms:null,at:Date.now()};
+  })();
+  sample={task,ticket,at:Date.now()};
+  try{return await task;}catch(err){if(sample?.task===task)sample=null;throw err;}
+ };
  const services={controller,modeSettings:managedSocket===undefined?undefined:request,serverPing,routingLibrary,diagnostics,maintenanceObserve,maintenanceDownloads,webUpdates,cliUpdates,tunnelCheck};
  let server;
  if(settings.authMode==='local'){

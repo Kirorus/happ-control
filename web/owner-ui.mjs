@@ -4,7 +4,7 @@
 // style-src hash of the static inline style (or narrowly allow inline styles),
 // connect-src 'self'; preserve all other transport restrictions. Login callback -> /owner.html.
 const API = Object.freeze({session:'/api/session',control:'/api/control',action:'/api/action',logout:'/api/logout',diagnostics:'/api/diagnostics',release:'/api/release',tunnelCheck:'/api/tunnel-check',serverPing:'/api/server-ping',serverPingStatus:'/api/server-ping-status',subscriptionFixture:'/api/subscription-fixture'});
-const types = new Set(['power','autostart','health-check','select','config-propose','config-apply','exclude-add','exclude-remove','subscription-refresh','subscription-select','subscription-add','subscription-remove']);
+const types = new Set(['profile-switch','power','autostart','health-check','select','config-propose','config-apply','exclude-add','exclude-remove','subscription-refresh','subscription-select','subscription-add','subscription-remove']);
 const isMembership=t=>t==='subscription-add'||t==='subscription-remove';
 const can=(s,type)=>s?.readOnly!==true&&(!Array.isArray(s?.capabilities)||s.capabilities.includes(type));
 const statuses = new Set(['pending','unknown','failed','succeeded','proposed']);
@@ -35,7 +35,7 @@ function checkedSnapshot(v){
  if(o&&Object.hasOwn(o,'connectionIssue')&&(!connectionIssues.has(o.connectionIssue)||o.running!==false||Object.hasOwn(o,'retryPending')||
     (['external','recovery'].includes(o.connectionIssue)&&(v.readOnly!==true||!Array.isArray(v.capabilities)||v.capabilities.length))))throw Error('Некорректное состояние подключения.');
  if(v?.schema!==1||!revision(v.revision)||!(v.observed===null||observation(v.observed))||!(v.lastKnownGood===null||config(v.lastKnownGood))||!(v.proposal===null||(config(v.proposal?.config)&&v.proposal.revision===v.revision))||!(op===null||(op&&revision(op.revision)&&op.revision<=v.revision&&types.has(op.type)&&statuses.has(op.status)&&Object.hasOwn(op,'desired'))))throw new Error('Некорректный ответ контроллера.');
- if(op&&!(op.type==='subscription-add'?op.desired==='add':op.type==='subscription-remove'?typeof op.desired==='string'&&/^[1-9]\d{0,3}$/.test(op.desired)&&Number(op.desired)<=2000:(op.type==='select'||op.type==='subscription-refresh'||op.type==='subscription-select')?typeof op.desired==='string':op.type==='power'||op.type==='autostart'||op.type==='health-check'?typeof op.desired==='boolean':config(op.desired)))throw new Error('Некорректный результат операции.');
+ if(op&&!(op.type==='subscription-add'?op.desired==='add':op.type==='subscription-remove'?typeof op.desired==='string'&&/^[1-9]\d{0,3}$/.test(op.desired)&&Number(op.desired)<=2000:(op.type==='select'||op.type==='profile-switch'||op.type==='subscription-refresh'||op.type==='subscription-select')?typeof op.desired==='string':op.type==='power'||op.type==='autostart'||op.type==='health-check'?typeof op.desired==='boolean':config(op.desired)))throw new Error('Некорректный результат операции.');
  return v;
 }
 export function observationStatus(state){
@@ -207,7 +207,8 @@ export function createOwnerClient(fetcher=globalThis.fetch.bind(globalThis),now=
  async function request(path,method='GET',body){
   const headers={},owner=session;
   if(method==='POST'){
-   if(path!==API.logout&&(!state||state.readOnly===true||state.lastOperation?.status==='pending'))throw Error('Действия недоступны. Обнови снимок.');
+   const cancelFailover=path===API.action&&body?.action?.type==='failover'&&body.action.value?.command==='disable';
+   if(path!==API.logout&&!cancelFailover&&(!state||(state.readOnly===true&&!(path===API.action&&body?.action?.type==='profile-preview'))||state.lastOperation?.status==='pending'))throw Error('Действия недоступны. Обнови снимок.');
    if(path===API.logout||path===API.action&&(types.has(body?.action?.type)||body?.action?.type==='mode-select'))reads.clear();
    if(['maintenance-stage','web-update-select','cli-update-select'].includes(body?.action?.type)){
     for(const key of ['/api/maintenance','/api/web-update','/api/cli-update'])reads.delete(key);
@@ -260,6 +261,17 @@ export function createOwnerClient(fetcher=globalThis.fetch.bind(globalThis),now=
    }).finally(()=>{refreshing=null;});
    return refreshing;
   },
+  async previewProfile(number){return exclusive(async()=>{
+   requireSession();const ticket=state?.observed?.catalogRevision;
+   if(!state?.observed?.profileNavigation||!Number.isSafeInteger(number)||number<1||number>2000)throw Error('Недоступно');
+   try{
+    const {data}=await request(API.action,'POST',{revision:state.revision,action:{type:'profile-preview',value:{number,ticket}}});
+    requireSession();
+    if(data?.number!==number||data.ticket!==ticket||!strings(data.serverIds)||!strings(data.serverLabels)||
+       data.serverIds.length!==data.serverLabels.length||!data.serverIds.every((v,i)=>v===`node-${i+1}`))throw Error('Список устарел');
+    return data;
+   }catch(e){if(e.status===401||e.status===403)clear();throw e;}
+  });},
   async act(action,expectedRevision){return exclusive(async()=>{
    requireSession();
    if(state?.readOnly===true)throw new Error('Режим только чтения.');
@@ -285,6 +297,14 @@ export function createOwnerClient(fetcher=globalThis.fetch.bind(globalThis),now=
     if(status!==200||data?.fixtureOnly!==true||!revision(data.revision)||!valid(data.current)||!data.current.selectors.includes(data.current.selector)||!(data.proposal===null||valid(data.proposal))||typeof data.rollbackAvailable!=='boolean')throw Error('Invalid fixture generation');return data;
    }catch(e){if(e.status===401||e.status===403)clear();throw e;}
   });},
+  async failover(value){
+   requireSession();if(!state||state.readOnly||!state.observed?.profileNavigation)throw Error('Недоступно');
+   const {data,status}=await request(API.action,'POST',{revision:state.revision,action:{type:'failover',value}});
+   requireSession();if(status!==200||typeof data?.enabled!=='boolean'||!revision(data.revision))throw Error('Нет подтверждения');
+   if(value.command==='disable'&&data.disabled===true&&data.enabled===false)return data;
+   if(!Array.isArray(data.rows)||!Array.isArray(data.profiles)||!Array.isArray(data.history)||typeof data.ticket!=='string'||!['reserve','auto'].includes(data.strategy))throw Error('Ответ устарел');
+   return data;
+  },
   async connectionModeSettings(action){return exclusive(async()=>{
    requireSession();if(!state||state.readOnly===true||observationStatus(state)!=='observed'||!['tun','proxy'].includes(state.observed?.connectionMode))throw Error('Mode settings unavailable');
    const contract=browserModeSettingsContract(),req=contract.request(action);
@@ -318,7 +338,7 @@ export function createOwnerClient(fetcher=globalThis.fetch.bind(globalThis),now=
   },
   tunnelCheck:()=>section(API.tunnelCheck,data=>{
    const o=state?.observed;
-   if(data?.kind!=='https-204'||!['measured','unknown','unavailable'].includes(data.status)||!Number.isSafeInteger(data.at)||
+   if(data?.kind!=='https-204'||(o?.profileNavigation&&data.ticket!==o.catalogRevision)||!['measured','unknown','unavailable'].includes(data.status)||!Number.isSafeInteger(data.at)||
       (data.status==='measured'?(!o?.running||!Number.isSafeInteger(data.ms)||data.ms<0||typeof data.selected!=='string'||data.selected!==(o.connectedNode??o.selected)):data.ms!==null))throw Error('Invalid measurement');
    return data;
   },'POST'),
@@ -365,13 +385,174 @@ export function displayServerRows(observed,{query='',protocol='',country='',sort
  const names=['ru','en'].map(locale=>new Intl.DisplayNames([locale],{type:'region',fallback:'none'}));
  const q=query.trim().toLocaleLowerCase();return rows.filter(r=>(!protocol||r.protocol===protocol)&&(!country||(country==='unknown'?r.countryHint===null:r.countryHint===country))&&(!q||`${r.id} ${r.label} ${r.countryHint??''} ${r.countryHint?names.map(n=>n.of(r.countryHint)??'').join(' '):''}`.toLocaleLowerCase().includes(q))).sort((a,b)=>sort==='name'?a.label.localeCompare(b.label)||a.index-b.index:a.index-b.index);
 }
-const labels={power:'Клиент VPN',autostart:'Автозапуск','health-check':'Health check',select:'Сервер','config-propose':'Предложение правил','config-apply':'Применение правил','exclude-add':'Добавление правила','exclude-remove':'Удаление правила','subscription-refresh':'Обновление подписки','subscription-select':'Выбор подписки','subscription-add':'Добавление подписки','subscription-remove':'Удаление подписки'};
+const labels={'profile-switch':'Смена сервера',power:'Клиент VPN',autostart:'Автозапуск','health-check':'Health check',select:'Сервер','config-propose':'Предложение правил','config-apply':'Применение правил','exclude-add':'Добавление правила','exclude-remove':'Удаление правила','subscription-refresh':'Обновление подписки','subscription-select':'Выбор подписки','subscription-add':'Добавление подписки','subscription-remove':'Удаление подписки'};
 const statusLabels={pending:'В процессе',unknown:'Результат неизвестен',failed:'Не подтверждено',succeeded:'Подтверждено',proposed:'Предложено · не применено'};
 const boolLabel=v=>v===true?'Включено':v===false?'Выключено':'Неизвестно';
 const formatTime=ms=>new Date(ms).toLocaleTimeString('ru-RU',{hour:'2-digit',minute:'2-digit',second:'2-digit'});
 
+// Old HTTPS-only samples must not qualify a server for the two-API filter.
+const foPair=r=>timeValid(r?.at)&&typeof r.api==='boolean'&&typeof r.telegram==='boolean';
+const foWorking=r=>foPair(r)&&r.status==='ok'&&r.api&&r.telegram;
+const foRank=r=>Number.isSafeInteger(r?.priority)&&r.priority>0?r.priority:null;
+const foTime=at=>new Date(at*1000).toLocaleString('ru-RU');
+const foApis=r=>`OpenAI ${r.api?'✓':'×'} · Telegram ${r.telegram?'✓':'×'}`;
+function foMeasurement(r){
+ if(!r)return '';
+ if(r.status==='unsupported')return 'Проверка не поддерживается';
+ if(!foPair(r)||!['ok','failed'].includes(r.status))return 'Нет данных по двум API';
+ if(!foWorking(r))return foApis(r)+' · сбой';
+ return foApis(r)+(Number.isFinite(r.ms)&&r.ms>=0?` · ${r.ms} мс`:'');
+}
+const foReasons=new Map([
+ ['openai','Сбой проверки OpenAI'],['telegram','Сбой проверки Telegram'],['both','Сбой проверок OpenAI и Telegram'],
+ ['https','Не прошла проверка HTTPS'],['retry','Повторные сбои запуска']
+]);
+function foEndpoint(pair){
+ if(!Array.isArray(pair)||!Number.isSafeInteger(pair[0])||!/^node-[1-9]\d{0,3}$/.test(pair[1]))return '—';
+ return `Подписка ${pair[0]} · сервер ${pair[1].slice(5)}`;
+}
+function foHint(f,o){
+ if(f.enabled&&f.limited===true)return 'Пауза для защиты от циклов: 3 переключения за 30 минут, включая откаты.';
+ if(o.pendingApply)return 'Автосмена приостановлена до применения списка серверов.';
+ const automatic=f.strategy==='auto';
+ if(!f.selectable)return 'Нет резерва. '+(automatic?'Отметь подписку с другими серверами.':'Добавь другой сервер в избранное.');
+ if(!f.enabled)return 'Ручной режим. Сервер не сменится без тебя.';
+ if(!o.running)return o.retryPending?'Ожидаем повторного запуска.':'Клиент остановлен. Автосмена его не запустит.';
+ return (automatic?'Разрешённые подписки':'Только избранные')+(f.misses?' · сбоев подряд: '+f.misses+'/3':' · при сбое проверим замену');
+}
+
 export function mountOwnerUi(doc,client=createOwnerClient()){
  const $=id=>doc.getElementById(id), text=(id,v)=>{$(id).textContent=v;};
+ let preview=null,checkedBasis=null,checkedAt=0,verified=false;
+ let fo=null,foReading=false,foWriting=false,foEpoch=0,foWhen=0,foSign='',foError=false;
+ function foPage(){return browsing()?.number||client.snapshot?.observed?.selectedProfile||0;}
+ function foCurrent(){const o=client.snapshot?.observed;return fo&&foEligible()&&fo.ticket===o.catalogRevision&&fo.number===foPage()?fo:null;}
+ function foEligible(){const s=client.snapshot;return !s?.readOnly&&['proxy','tun'].includes(s?.observed?.connectionMode)&&s.observed.profileNavigation===true&&typeof client.failover==='function';}
+ function foButtons(){
+  if(!$('fo-card'))return;
+  const ok=foEligible(),f=foCurrent(),sw=$('fo-switch'),o=client.snapshot?.observed;
+  $('fo-card').hidden=!ok;$('fo-tools').hidden=!ok||!f;
+  $('fo-health').hidden=$('fo-settings').hidden=!f;
+  if(!ok)return;
+  text('fo-title','Автосмена · '+(o.connectionMode==='proxy'?'Proxy':'TUN'));
+  const frozen=busy||foWriting||foError||!!o.pendingApply;
+  sw.disabled=foWriting||(!foError&&!f?.enabled&&(frozen||!f?.selectable));
+  if(foError||!f){
+   sw.removeAttribute('role');sw.removeAttribute('aria-checked');sw.removeAttribute('aria-labelledby');
+   sw.setAttribute('aria-label',foError?'Выключить автосмену сервера':'Автосмена сервера: нет данных');
+  }else{
+   sw.removeAttribute('aria-label');sw.setAttribute('role','switch');sw.setAttribute('aria-labelledby','fo-title');
+   sw.setAttribute('aria-checked',String(f.enabled));
+  }
+  sw.textContent=foWriting?'Сохраняю…':foError?'Выключить':!f?'—':f.enabled?'Вкл.':'Выкл.';
+  $('fo-strategy').disabled=!f||frozen;
+  for(const control of $('fo-profiles').querySelectorAll('input,button'))control.disabled=frozen;
+  const hit=f?.rows.find(r=>r.id===$('node-select').value);
+  $('fo-favorite').disabled=!hit||frozen;$('fo-favorite').setAttribute('aria-pressed',String(!!hit?.favorite));
+  text('fo-favorite',hit?.favorite?'★ Убрать из избранного':'☆ В избранное');
+  const promote=$('fo-promote');promote.hidden=!hit?.favorite||!(foRank(hit)>1);promote.disabled=promote.hidden||frozen;
+  $('fo-scan').disabled=frozen||!f||!o.running||!f.rows.length;
+  text('fo-scan',f?.scan?.active?'Остановить проверку':'Проверить API');
+ }
+ function foProfiles(f){
+  const list=$('fo-profiles'),labels=diagnostic?.subscriptions?.refreshTicket===f.ticket?diagnostic.subscriptions.profiles:[];
+  const key=JSON.stringify([f.profiles,labels.map(p=>p.title)]);
+  if(list.dataset.basis===key)return;
+  const titles=new Map(labels.map(p=>[p.number,p.title]));
+  const ordered=[...f.profiles].sort((a,b)=>(foRank(a)??Infinity)-(foRank(b)??Infinity));
+  list.dataset.basis=key;list.replaceChildren();
+  for(const p of ordered){
+   const row=make('div','','fo-profile'),label=make('label',''),input=make('input','');
+   const title=titles.get(p.number)||'Подписка '+p.number,rank=p.allowed&&foRank(p);
+   row.dataset.number=p.number;input.type='checkbox';input.checked=p.allowed;
+   input.addEventListener('change',()=>{input.checked=p.allowed;void foSet('profile',{number:p.number});});
+   label.append(input);if(rank)label.append(make('strong',rank+'.'));
+   label.append(make('span',title));row.append(label);
+   if(rank>1){
+    const first=make('button','↑ Первой');first.type='button';
+    first.setAttribute('aria-label','Поставить первой подписку «'+title+'»');
+    first.addEventListener('click',()=>void foSet('promote-profile',{number:p.number}));row.append(first);
+   }
+   list.append(row);
+  }
+ }
+ function foShow(){
+  const f=foCurrent();
+  if(f?.strategy==='auto')foProfiles(f);
+  foButtons();if(!foEligible())return;
+  if(foError){text('fo-hint','Состояние неизвестно. Можно отправить команду выключения.');return;}
+  if(!f){text('fo-hint','Читаем настройку…');return;}
+  const automatic=f.strategy==='auto',o=client.snapshot.observed;
+  const h=f.health,health=$('fo-health');
+  if(foPair(h)){
+   const pair=make('strong',foApis(h));pair.dataset.tone=h.api&&h.telegram?'good':'warn';
+   health.replaceChildren(pair,make('span','Последняя проверка · '+foTime(h.at)));
+  }else health.textContent='OpenAI и Telegram · нет данных';
+  text('fo-hint',foHint(f,o));
+  $('fo-strategy').value=f.strategy;$('fo-profiles').hidden=!automatic;
+  const order=automatic?'Подписки — в порядке выбора. В каждой сначала избранные по приоритету, затем остальные по скорости.':'Только избранные из всех подписок, в порядке ★ 1, ★ 2 и далее.';
+  text('fo-order',order+(f.enabled?' Смена способа подбора выключит автосмену.':''));
+  const last=f.lastGood?' · Последний рабочий: '+foEndpoint([f.lastGood.number,f.lastGood.id]):'';
+  text('fo-pool','Избранных во всех подписках: '+f.favorites+last);
+  const history=$('fo-history');history.replaceChildren();
+  if(!f.history.length)history.textContent='Автоматических переключений пока нет.';
+  for(const it of f.history){
+   const rollback=it.reason==='rollback',line=make('div',''),from=foEndpoint(it.source),to=foEndpoint(it.target);
+   const why=foReasons.get(rollback?it.cause:it.reason);
+   const status=make('strong',rollback?'Откат':why?'Переключено':'Статус неизвестен');
+   status.dataset.tone=rollback?'warn':'neutral';
+   line.append(make('time',foTime(it.at)),status,make('span',why||'Причина не указана'),
+    make('span',rollback?`Попытка: ${to}. Возврат: ${from}.`:`${from} → ${to}`));
+   history.append(line);
+  }
+  text('fo-results',(f.scan?.active?'Проверено '+f.scan.done+' / '+f.scan.total+' · ':'')+'Доступны OpenAI и Telegram: '+f.rows.filter(x=>foWorking(x.result)).length+' из '+f.rows.length+' за 30 мин.');
+ }
+ function applyFo(result){
+  const o=client.snapshot?.observed;
+  if(result.ticket!==o?.catalogRevision){if(!busy&&!dialog.open&&o)void refresh();return;}
+  if(result.number!==foPage())return;fo=result;foError=false;foWhen=Date.now();
+  const sig=JSON.stringify([result.ticket,result.number,result.rows]);foShow();
+  if(sig!==foSign){foSign=sig;renderServers(o);syncControls();}
+ }
+ function foUnavailable(){
+  const stale=!!fo;fo=null;foSign='';foError=true;
+  if(stale&&foEligible()){renderServers(client.snapshot.observed);syncControls();}
+  else foShow();
+ }
+ async function readFo(force=false){
+  if(!foEligible()||foWriting||foReading||doc.hidden||busy||!client.sessionExpiresAt)return;
+  if(!force&&Date.now()-foWhen<(fo?.scan?.active?4000:15000))return;
+  const epoch=foEpoch;foReading=true;foWhen=Date.now();
+  try{const r=await client.failover({command:'read',page:foPage()});if(epoch===foEpoch&&foEligible())applyFo(r);}
+  catch{if(epoch===foEpoch)foUnavailable();}
+  finally{foReading=false;}
+ }
+ async function foSet(command,extra={}){
+  const f=foCurrent();if((command!=='disable'&&(!f||foError))||foWriting||!foEligible())return;
+  foEpoch++;foWriting=true;foButtons();
+  try{
+   const r=await client.failover(command==='disable'?{command}:{command,page:foPage(),revision:f.revision,ticket:f.ticket,...extra});
+   if(command==='disable'){if(r.enabled!==false)throw Error();fo=f?{...f,revision:r.revision,enabled:false,misses:0,health:null}:null;foError=false;foWhen=0;notice('Автосмена выключена. Текущий VPN и автозапуск не изменены.','good');}
+   else{applyFo(r);notice(command==='enable'?'Автосмена включена.':command==='scan'?'Проверяем OpenAI и Telegram без смены сервера.':command==='cancel'?'Очередь остановлена.':r.enabled?'Резерв обновлён.':'Настройки сохранены. Автосмена выключена.','good');}
+  }catch{foWhen=0;foUnavailable();notice('Настройка не подтверждена. Сверь состояние перед повтором.','warn');}
+  finally{foWriting=false;foShow();if(!foWhen)void readFo(true);}
+ }
+ $('fo-switch')?.addEventListener('click',()=>void foSet(foError||foCurrent()?.enabled?'disable':'enable'));
+ $('fo-strategy')?.addEventListener('change',e=>void foSet('strategy',{strategy:e.target.value}));
+ $('fo-favorite')?.addEventListener('click',()=>void foSet('favorite',{id:$('node-select').value,number:foPage()}));
+ $('fo-promote')?.addEventListener('click',()=>void foSet('promote-favorite',{id:$('node-select').value,number:foPage()}));
+ $('fo-scan')?.addEventListener('click',()=>void foSet(foCurrent()?.scan?.active?'cancel':'scan'));
+ $('fo-only')?.addEventListener('change',()=>{renderServers(client.snapshot?.observed);syncControls();});
+ function resetFilters(){
+  if($('fo-only'))$('fo-only').checked=false;
+  $('server-search').value='';$('server-protocol').value='';$('server-country').value='';$('server-sort').value='index';$('node-select').value='';
+ }
+ function browsing(){return preview&&preview.ticket===client.snapshot?.observed?.catalogRevision?preview:null;}
+ doc.defaultView?.addEventListener('hashchange',()=>{
+  if(preview&&doc.defaultView.location.hash!=='#inventory'){
+   preview=null;resetFilters();renderServers(client.snapshot?.observed,true);syncControls();
+  }
+ });
  let routingUi=null,draftBasis=null,tunnelRevision=null,tunnelBasis=null,diagnosticBasis=null,maintenanceBasis=null;
  let busy=false,confirmation=null,loadedAt=null,sessionWasActive=false,diagnostic=null,reviewVersion=null,fixtureState=null,tunnelHistory=[],pingResult=null,pingRoute=null,pingLoading=false,pingLoadedKey=null;
  const diagnosticIds=['diagnostics-happ','diagnostics-autostart','diagnostics-tailnet','diagnostics-exit','diagnostics-warnings','diagnostics-internet','diagnostics-lan','diagnostics-route'];
@@ -528,7 +709,21 @@ export function mountOwnerUi(doc,client=createOwnerClient()){
    const actions=make('div','','subscription-card-actions'),choose=make('button',p.active?'Выбрана':p.cachedLinks>0?'Выбрать':'Сначала обновить','subscription-choose'+(p.active||!p.cachedLinks?'':' primary'));
    choose.type='button';choose.dataset.number=String(p.number);choose.dataset.available=String(!p.active&&known(p.cachedLinks)&&p.cachedLinks>0);
    choose.disabled=true;choose.title=p.active?'Эта подписка выбрана':p.cachedLinks>0?'Показать серверы этой подписки':'Сначала обнови подписку';
-   choose.addEventListener('click',()=>{const s=client.snapshot;if(choose.disabled||busy||observationStatus(s)!=='observed')return;submitSubscriptionRefresh({type:'subscription-select',value:{number:p.number,ticket:value.refreshTicket}},s.revision);});actions.append(choose,update);membership.removeButton(actions,p,value.refreshTicket);card.append(actions);
+   if(o?.profileNavigation&&p.cachedLinks>0){
+    choose.dataset.available='true';choose.textContent='Серверы';choose.title='Посмотреть серверы без смены подключения';
+    choose.setAttribute('aria-label','Серверы · '+title.textContent);
+   }
+   choose.addEventListener('click',()=>{
+    const s=client.snapshot;if(choose.disabled||busy||observationStatus(s)!=='observed')return;
+    if(!o?.profileNavigation)return submitSubscriptionRefresh({type:'subscription-select',value:{number:p.number,ticket:value.refreshTicket}},s.revision);
+    run(async()=>{
+     const next=p.active?null:await client.previewProfile(p.number);
+     if(s!==client.snapshot||s.observed.catalogRevision!==value.refreshTicket)throw Error('Список изменился');
+     preview=next?{...next,title:title.textContent}:null;resetFilters();
+     doc.defaultView.location.hash='inventory';
+     notice(s.readOnly?'Только просмотр. Панель не управляет этим подключением.':next?'Просмотр подписки. Подключение не менялось.':'');
+    },'Открываем список…');
+   });actions.append(choose,update);membership.removeButton(actions,p,value.refreshTicket);card.append(actions);
    return card;
   }));
  }
@@ -670,20 +865,29 @@ export function mountOwnerUi(doc,client=createOwnerClient()){
   $('fixture-refresh').disabled=!fixtureReady;$('fixture-profile').disabled=!prepare;$('fixture-use').disabled=!prepare||!number||number===f?.current.active;$('fixture-remove').disabled=!prepare||!number||f?.current.profiles===1;$('fixture-import').disabled=!prepare;
   $('fixture-selector').disabled=!fixtureReady||!f?.proposal;$('fixture-publish').disabled=!fixtureReady||!f?.proposal?.selectors.includes(selector);$('fixture-rollback').disabled=!fixtureReady||!f?.rollbackAvailable;
   for(const button of $('subscription-list').querySelectorAll('.subscription-update'))button.disabled=!ready||!s?.capabilities?.includes('subscription-refresh')||(s?.observed?.connectionMode&&diagnostic?.subscriptions?.refreshTicket!==s.observed.catalogRevision)||!/^[a-f0-9]{64}$/.test(diagnostic?.subscriptions?.refreshTicket??'');
-  for(const b of $('subscription-list').querySelectorAll('.subscription-choose'))b.disabled=!ready||!s?.capabilities?.includes('subscription-select')||b.dataset.available!=='true'||diagnostic?.subscriptions?.refreshTicket!==s?.observed?.catalogRevision;
+  const nav=s?.observed?.profileNavigation===true;
+  for(const b of $('subscription-list').querySelectorAll('.subscription-choose')){
+   const browse=nav&&!busy&&!routingUi?.busy&&observationStatus(s)==='observed';
+   b.disabled=!(browse||ready&&can(s,'subscription-select'))||b.dataset.available!=='true'||diagnostic?.subscriptions?.refreshTicket!==s?.observed?.catalogRevision;
+  }
   $('refresh').disabled=busy||!!routingUi?.busy;$('logout').disabled=busy||!!routingUi?.busy||!client.sessionExpiresAt;$('release-check').disabled=busy||!client.sessionExpiresAt;
   $('tunnel-check').disabled=!ready||tunnelBasis===s||s?.observed?.connectionMode==='proxy'||!client.sessionExpiresAt||!s?.observed?.running;
-  $('server-ping').disabled=(s?.observed?.serverIds?.length>128)||!ready||pingLoading||pingResult?.status==='running'||!s?.observed?.catalogRevision||!s?.observed?.serverIds.length;
+  $('server-ping').disabled=!!browsing()||(s?.observed?.serverIds?.length>128)||!ready||pingLoading||pingResult?.status==='running'||!s?.observed?.catalogRevision||!s?.observed?.serverIds.length;
   $('release-prepare').disabled=!ready||!client.sessionExpiresAt||!reviewVersion;
   for(const [id,type] of [['power','power'],['autostart','autostart'],['health','health-check'],['node-select','select'],['rule-draft','config-propose'],['propose','config-propose']])$(id).disabled=!ready||!can(s,type);
-  $('select-node').disabled=!ready||!can(s,'select')||!$('node-select').value||($('node-select').value===s?.observed?.selected&&!s?.observed?.connectionPending);
+  const other=browsing();
+  if(nav)$('node-select').disabled=!ready||!can(s,'profile-switch');
+  $('select-node').disabled=$('node-select').disabled||!$('node-select').value||(!other&&$('node-select').value===s?.observed?.selected&&!s?.observed?.connectionPending);
   $('apply-proposal').disabled=!ready||!can(s,'config-apply')||!s.proposal||!showDiff('review',s.observed.exclusions,s.proposal.config.exclusions);
+  foButtons();
   $('rule-import').disabled=!ready||!can(s,'config-propose');routingUi?.sync();
  }
  function renderServers(o,reset=false){
+  const live=o,other=browsing();
+  if(other)o={...o,serverIds:other.serverIds,serverLabels:other.serverLabels,selected:null,connectedNode:null};
   const select=$('node-select'),previous=reset?o?.selected:select.value;
   const protocol=$('server-protocol'),old=protocol.value;
-  const metadata=client.snapshot?.serverRows??[];
+  const metadata=other?[]:client.snapshot?.serverRows??[];
   const all=displayServerRows(o,{metadata}),protocols=[...new Set(all.map(r=>r.protocol).filter(Boolean))].sort();
   const options=[make('option','Все протоколы'),...protocols.map(p=>{const n=make('option',p);n.value=p;return n;})];options[0].value='';protocol.replaceChildren(...options);protocol.value=protocols.includes(old)?old:'';
   const country=$('server-country'),oldCountry=country.value,displayCountry=new Intl.DisplayNames(['ru'],{type:'region',fallback:'none'}),countries=[...new Set(all.map(r=>r.countryHint).filter(Boolean))].sort();
@@ -691,19 +895,39 @@ export function mountOwnerUi(doc,client=createOwnerClient()){
   const key=client.snapshot?.readOnly?null:latencyKey(o);text('server-ping-path',o?.connectionMode?'ICMP RTT до сервера по маршруту хоста, не HTTPS через сервер.':'Xray: HTTPS GET (любой HTTP-ответ, до 5 с); публичные IPv4. '+(o?.running?'Маршрут может проходить через VPN.':'Текущий маршрут хоста.'));
   if(pingRoute!==key){pingResult=null;pingRoute=key;pingLoadedKey=null;}
   const p=pingResult,progress=$('server-ping-progress');progress.hidden=!p||p.status==='idle';progress.max=p?.total||1;progress.value=p?.done||0;
-  text('server-ping',p?.status==='running'?'Проверяем…':'↻ Проверить все');
+  text('server-ping',p?.status==='running'?'Проверяем…':foEligible()?'↻ Пинг (ICMP)':'↻ Проверить все');
   text('server-ping-status',!p||p.status==='idle'?(o?.connectionMode?'Нет замеров · ICMP (RTT)':'Нет замеров · Xray Observatory'):p.status==='running'?p.done+' / '+p.total+' · проверяем':p.status==='failed'?'Серия не завершена · история сохранена':p.rows.filter(r=>r.status==='measured').length+' / '+p.total+' ответили · '+formatTime(p.at));
-  const measured=new Map((pingResult?.rows??[]).map(r=>[r.id,r]));
-  const rows=displayServerRows(o,{query:$('server-search').value,protocol:protocol.value,country:country.value,sort:$('server-sort').value,metadata});
+  if(other){text('server-ping-status',foEligible()?'Пинг ICMP доступен для назначенной подписки.':'Замеры доступны для назначенной подписки.');progress.hidden=true;}
+  const measured=new Map((other?[]:pingResult?.rows??[]).map(r=>[r.id,r]));
+  let rows=displayServerRows(o,{query:$('server-search').value,protocol:protocol.value,country:country.value,sort:$('server-sort').value,metadata});
   if($('server-sort').value==='ping')rows.sort((a,b)=>(measured.get(a.id)?.ms??Infinity)-(measured.get(b.id)?.ms??Infinity)||a.index-b.index);
+  const stats=new Map((foCurrent()?.rows||[]).map(r=>[r.id,r]));
+  if(foCurrent()&&$('fo-only')?.checked)rows=rows.filter(r=>foWorking(stats.get(r.id)?.result));
+  if($('server-sort').value==='https'){
+   const delay=r=>foWorking(r)?r.ms??Number.MAX_SAFE_INTEGER:Infinity;
+   rows.sort((a,b)=>delay(stats.get(a.id)?.result)-delay(stats.get(b.id)?.result));
+  }
+  if($('server-sort').value==='favorites'){
+   const rank=r=>r?.favorite?foRank(r)??Number.MAX_SAFE_INTEGER:Infinity;
+   rows.sort((a,b)=>rank(stats.get(a.id))-rank(stats.get(b.id)));
+  }
   text('inventory-count',o?`${rows.length} / ${all.length}`:'—');
   const placeholder=make('option',o?'Выбрать сервер':'Нет списка серверов');placeholder.value='';
   select.replaceChildren(placeholder,...rows.map(r=>{const n=make('option',r.label===r.id?r.id:`${r.id.replace(/^node-/,'')} · ${r.label}`);n.value=r.id;return n;}));select.value=rows.some(r=>r.id===previous)?previous:'';
   const focused=$('server-list').contains(doc.activeElement)?doc.activeElement.dataset.selector:null;
   if(focused)requestAnimationFrame(()=>{if(doc.activeElement===doc.body)[...$('server-list').querySelectorAll('button')].find(b=>b.dataset.selector===focused)?.focus({preventScroll:true});});
   renderList('server-list',rows.map(r=>`${r.id.replace(/^node-/,'')} · ${r.label}${r.countryHint?` · ${displayCountry.of(r.countryHint)??r.countryHint}`:''}${r.id===o?.selected&&!o?.connectionPending?' · выбран':''}`),o?'Нет совпадений':'Список серверов недоступен');
-  if(rows.length)[...$('server-list').children].forEach((item,i)=>{const view=latencyBadge(measured.get(rows[i].id));const row=rows[i];Object.assign(item.dataset,{selector:row.id,name:row.label,protocol:row.protocol||'',country:row.countryHint||'',configured:String(row.id===o?.selected&&!o?.connectionPending),connected:String(!!o?.running&&row.id===o?.connectedNode&&!o?.connectionPending&&!o?.pendingApply)});item.dataset.ping=view.label;item.dataset.pingTone=view.tone;item.dataset.pingHistory=view.history;item.dataset.pingHint=view.hint;});
-  renderEndpoint(o);
+  if(rows.length)[...$('server-list').children].forEach((item,i)=>{
+   const row=rows[i],view=latencyBadge(measured.get(row.id)),stat=stats.get(row.id),m=stat?.result;
+   Object.assign(item.dataset,{selector:row.id,name:row.label,protocol:row.protocol||'',country:row.countryHint||'',
+    configured:String(row.id===o?.selected&&!o?.connectionPending),connected:String(!!o?.running&&row.id===o?.connectedNode&&!o?.connectionPending&&!o?.pendingApply),
+    ping:view.label,pingTone:view.tone,pingHistory:view.history,pingHint:view.hint,
+    foRank:stat?.favorite?('★ '+(foRank(stat)??'')).trim():'',
+    fo:foMeasurement(m),foTone:foWorking(m)?'good':foPair(m)&&m.status!=='unsupported'?'warn':'neutral',
+    foTime:timeValid(m?.at)?foTime(m.at):''});
+  });
+  renderEndpoint(live);
+  foShow();if(foEligible()&&!foError&&!foCurrent())queueMicrotask(()=>void readFo(true));
  }
  function renderEndpoint(o){
   const profiles=o?.catalogRevision&&diagnostic?.subscriptions?.refreshTicket!==o.catalogRevision?null:diagnostic?.subscriptions?.profiles;
@@ -715,7 +939,9 @@ export function mountOwnerUi(doc,client=createOwnerClient()){
   text('endpoint-caption',connected?'Текущий сервер':stopped?'Выбранный сервер':'Сервер');
   text('active-node',connected&&o.connectedNode?(o.connectedLabel||o.connectedNode):stopped?(o.serverLabels?.[o.serverIds.indexOf(o.selected)]??o.selected??'Не выбран'):'Неизвестно');
   text('connection-profile',profileTitle);
-  text('select-node',o?.connectionPending?'Подключить':'Выбрать сервер');
+  const other=browsing();
+  if(other)text('inventory-profile',other.title+' · просмотр'+(client.snapshot?.readOnly?' · только чтение':connected?' · сейчас подключён: '+profileTitle:''));
+  text('select-node',client.snapshot?.readOnly?'Только чтение':o?.profileNavigation?(connected?'Переключиться':'Назначить сервер'):o?.connectionPending?'Подключить':'Выбрать сервер');
  }
  function renderInstanceMode(value){
   const s=client.snapshot,o=s?.observed,managed=['tun','proxy'].includes(o?.connectionMode),bound=managed&&diagnostic?.subscriptions?.refreshTicket===o.catalogRevision&&value?.desired?.mode===o.connectionMode;
@@ -738,6 +964,7 @@ export function mountOwnerUi(doc,client=createOwnerClient()){
  }
  function render(){
   const s=client.snapshot,expires=client.sessionExpiresAt,o=s?.observed,op=s?.lastOperation;
+  if(!expires){fo=null;foEpoch++;foSign='';foWhen=0;foError=false;}
   sessionWasActive=Boolean(expires);text('session-state',expires?`Сеанс до ${formatTime(expires)}`:'Нет сеанса');$('login').hidden=Boolean(expires);
   $('dashboard').hidden=!s;$('empty').hidden=Boolean(s);text('empty-title',expires?'Снимок недоступен':'Требуется вход');
   $('diagnostics').hidden=!expires;$('diagnostics-refresh').disabled=busy||!expires;if(!expires){maintenanceSeen=false;cliUpdateReport=null;showWebUpdate(null);showMaintenance(null,'');reviewVersion=null;text('release-prepare-result','Проверка файлов не выполнена.');text('release-result','Проверка не выполнена.');text('tunnel-result','Нет замера');}
@@ -752,7 +979,9 @@ export function mountOwnerUi(doc,client=createOwnerClient()){
   const [title,detail]=connectionStatus(o??fallback);
   text('power-state',title);
   const running=(o??fallback)?.running;
-  $('power-state').closest('.channel').dataset.state=running?'on':running===false&&!detail?'off':'unknown';
+  const tun=running&&o?.connectionMode==='tun';
+  $('power-state').closest('.channel').dataset.state=running&&!tun?'on':running===false&&!detail?'off':'unknown';
+  if(tun&&checkedBasis===s)showConnectivity(verified);
   if(detail&&mode==='observed'){
    text('observation',o.retryPending?'Запуск отложен':s.readOnly?'Только чтение':'Последняя попытка');
    $('observation').dataset.tone='warn';$('observation-help').hidden=false;text('observation-help',detail);
@@ -768,6 +997,7 @@ export function mountOwnerUi(doc,client=createOwnerClient()){
    tunnelRevision=s?.revision;
    text('tunnel-result',!o?.running?'Нет замера':o.connectionMode==='proxy'?'Проверка прокси — в параметрах клиента.':'Клиент запущен локально. HTTPS не проверен.');
   }
+  if(!browsing())preview=null;
   renderServers(o,true);
   renderList('observed-rules',o?.exclusions??[],Array.isArray(s?.capabilities)&&!can(s,'config-apply')?'Управление правилами недоступно':o?'Нет правил':'Наблюдение недоступно');const basis=o&&JSON.stringify(o.exclusions);if(basis!==draftBasis){draftBasis=basis;$('rule-draft').value=o?.exclusions.join('\n')??'';}
   const baseline=s?.lastKnownGood;text('baseline-count',baseline?`${baseline.exclusions.length} правил`:'Нет проверенной версии');renderList('baseline-rules',baseline?.exclusions??[],baseline?'Пустой список':'База неизвестна');
@@ -781,6 +1011,7 @@ export function mountOwnerUi(doc,client=createOwnerClient()){
   if(isMembership(op?.type))text('operation-desired',op.type==='subscription-add'?'Добавить профиль':'Удалить профиль № '+op.desired);
   $('desired-rules-wrap').hidden=!op||typeof op.desired!=='object';renderList('desired-rules',op&&typeof op.desired==='object'?op.desired.exclusions:[]);
   renderFixture();syncControls();
+  if(tun&&checkedBasis!==s)queueMicrotask(autoCheck);
  }
  function dismiss(){confirmation=null;if(dialog.open)dialog.close();}
  async function run(work,progress){
@@ -866,20 +1097,37 @@ export function mountOwnerUi(doc,client=createOwnerClient()){
  $('fixture-import').addEventListener('click',()=>fixtureAction('fixture-import',{type:'subscription-prepare',operation:'import'}));
  $('fixture-publish').addEventListener('click',()=>fixtureAction('fixture-publish',{type:'subscription-publish',selector:Number($('fixture-selector').value)}));
  $('fixture-rollback').addEventListener('click',()=>fixtureAction('fixture-rollback',{type:'subscription-rollback'}));
+ function showConnectivity(ok){
+  text('power-state',ok?'Подключено':'Нет ответа');
+  $('power-state').closest('.channel').dataset.state=ok?'on':'unknown';
+  $('power').setAttribute('aria-label','Клиент VPN: '+$('power-state').textContent+'. Выключить');
+ }
+ function autoCheck(){
+  const s=client.snapshot;
+  if(doc.hidden||busy||tunnelBasis||!s?.observed?.running||s.observed.connectionMode!=='tun'||
+     observationStatus(s)!=='observed'||(s===checkedBasis&&Date.now()-checkedAt<60000))return;
+  $('tunnel-check').click();
+ }
+ doc.addEventListener('visibilitychange',autoCheck);
  $('tunnel-check').addEventListener('click',async()=>{
   if($('tunnel-check').disabled)return;
   const basis=client.snapshot;tunnelBasis=basis;syncControls();text('tunnel-result','Проверяем HTTPS…');
+  const tun=basis?.observed?.connectionMode==='tun';
+  if(tun){text('power-state','Проверка…');$('power-state').closest('.channel').dataset.state='unknown';}
+  let ok=false;
   try{
    const r=await client.tunnelCheck();if(client.snapshot!==basis)return;
-   tunnelHistory=recordTunnelHistory(tunnelHistory,r);renderTunnelHistory();
-   text('tunnel-result',r.status==='measured'?`${r.ms} мс · ${r.selected} · HTTPS 204 · ${new Date(r.at).toLocaleTimeString('ru-RU')}`:'Ответ HTTPS 204 не подтверждён.');
+   ok=r.status==='measured';tunnelHistory=recordTunnelHistory(tunnelHistory,r);renderTunnelHistory();
+   text('tunnel-result',r.status==='measured'?`${r.ms} мс · ${r.selected} · HTTPS 204 · ${new Date(r.at).toLocaleTimeString('ru-RU')}`:'Клиент запущен, но HTTPS не подтверждён. Проверь другой сервер.');
   }catch{if(client.snapshot===basis)text('tunnel-result','Проверка HTTPS недоступна.');}
-  finally{if(tunnelBasis===basis)tunnelBasis=null;if(client.sessionExpiresAt)syncControls();else if(!busy){dismiss();render();}}
+  finally{
+   if(tun&&client.snapshot===basis){checkedBasis=basis;checkedAt=Date.now();verified=ok;showConnectivity(ok);}
+   if(tunnelBasis===basis)tunnelBasis=null;if(client.sessionExpiresAt)syncControls();else if(!busy){dismiss();render();}}
  });
  async function fetchLatency(mode){
-  const key=latencyKey(client.snapshot?.observed);if(!key||pingLoading||busy||!client.sessionExpiresAt||client.snapshot?.readOnly||observationStatus(client.snapshot)!=='observed')return;
-  pingLoading=true;syncControls();try{const p=await client.serverPing(mode);if(latencyKey(client.snapshot?.observed)!==key||!client.sessionExpiresAt)return;pingRoute=key;pingLoadedKey=key;pingResult=p;renderServers(client.snapshot.observed);}
-  catch{if(latencyKey(client.snapshot?.observed)===key){pingLoadedKey=key;pingResult=null;renderServers(client.snapshot?.observed);text('server-ping-status','Проверка недоступна. Повтори.');}}
+  const key=latencyKey(client.snapshot?.observed);if(browsing()||!key||pingLoading||busy||!client.sessionExpiresAt||client.snapshot?.readOnly||observationStatus(client.snapshot)!=='observed')return;
+  pingLoading=true;syncControls();try{const p=await client.serverPing(mode);if(browsing()||latencyKey(client.snapshot?.observed)!==key||!client.sessionExpiresAt)return;pingRoute=key;pingLoadedKey=key;pingResult=p;renderServers(client.snapshot.observed);}
+  catch{if(!browsing()&&latencyKey(client.snapshot?.observed)===key){pingLoadedKey=key;pingResult=null;renderServers(client.snapshot?.observed);text('server-ping-status',foEligible()?'Пинг ICMP недоступен. Повтори.':'Проверка недоступна. Повтори.');}}
   finally{pingLoading=false;if(client.sessionExpiresAt)syncControls();else render();}
  }
  $('server-ping').addEventListener('click',()=>{if(!$('server-ping').disabled)void fetchLatency('start');});
@@ -898,7 +1146,16 @@ export function mountOwnerUi(doc,client=createOwnerClient()){
  for(const [id,event] of [['server-search','input'],['server-protocol','change'],['server-country','change'],['server-sort','change']])$(id).addEventListener(event,()=>{renderServers(client.snapshot?.observed);syncControls();});
  for(const key of ['http','socks'])$('instance-'+key+'-copy').addEventListener('click',async()=>{const input=$('instance-'+key);if(!client.sessionExpiresAt||!input.value)return;input.select();try{await doc.defaultView.navigator.clipboard.writeText(input.value);notice('Адрес скопирован.');}catch{notice('Выделен адрес для копирования.','warn');}});
  $('diagnostics-refresh').addEventListener('click',()=>{if(!$('diagnostics-refresh').disabled)void readDiagnostics();});
- $('select-node').addEventListener('click',()=>{const o=client.snapshot?.observed,id=$('node-select').value;if(o?.serverIds.includes(id)&&(o.selected!==id||o.connectionPending)){const label=o.serverLabels?.[o.serverIds.indexOf(id)],target=label&&label!==id?label+' ('+id+')':id;
+ $('select-node').addEventListener('click',()=>{
+   const o=client.snapshot?.observed,id=$('node-select').value;if($('select-node').disabled)return;
+   if(o?.profileNavigation){
+    const other=browsing(),list=other||o,index=list.serverIds.indexOf(id);if(index<0)return;
+    const number=other?.number??o.selectedProfile,name=other?.title??$('inventory-profile').textContent;
+    const detail=o.running?'Будет короткий разрыв. Если запуск или проверка HTTPS не пройдёт, попробуем вернуть прежний сервер.':'Клиент останется выключенным. Сервер будет использован при следующем запуске.';
+    return ask({type:'profile-switch',value:{number,id,ticket:o.catalogRevision}},o.running?'Переключить сервер?':'Назначить сервер?',
+     `${name} → ${list.serverLabels?.[index]??id}. ${detail} Автозапуск не изменится.`);
+   }
+   if(o?.serverIds.includes(id)&&(o.selected!==id||o.connectionPending)){const label=o.serverLabels?.[o.serverIds.indexOf(id)],target=label&&label!==id?label+' ('+id+')':id;
    ask({type:'select',id},'Выбрать сервер?',`${target}. ${o.running?'Соединение может прерваться.':'Для следующего подключения.'}`);}});
  $('propose-form').addEventListener('submit',e=>{e.preventDefault();const o=client.snapshot?.observed;if(!o||busy)return;try{const exclusions=parseExclusions($('rule-draft').value);if(JSON.stringify(exclusions)===JSON.stringify(o.exclusions)){notice('Нет изменений.','warn');return;}if(new TextEncoder().encode(JSON.stringify({revision:client.snapshot.revision,action:{type:'config-propose',value:{exclusions}}})).length>8192)throw new Error('Запрос превышает 8 КиБ. Сократи список.');ask({type:'config-propose',value:{exclusions}},'Создать предложение?', 'Правила хоста не меняются. Применение — отдельное подтверждение.',[o.exclusions,exclusions]);}catch(error){notice(error.message,'bad');}});
  $('apply-proposal').addEventListener('click',()=>{const s=client.snapshot;if(!s?.observed||!s.proposal)return;ask({type:'config-apply',proposalRevision:s.proposal.revision},'Применить правила?',`Предложение REV ${s.proposal.revision}. Изменение может повлиять на маршрутизацию.`,[s.observed.exclusions,s.proposal.config.exclusions]);});
@@ -916,8 +1173,9 @@ export function mountOwnerUi(doc,client=createOwnerClient()){
  },'Завершение сеанса…');});
  const timer=setInterval(()=>{
   if(busy)return;
+  void readFo();
   if(sessionWasActive&&!client.sessionExpiresAt){dismiss();render();notice('Сеанс истёк. Войди снова.','warn');return;}
-  if(!Array.isArray(client.snapshot?.capabilities)||client.snapshot.lastOperation?.status!=='pending')return;
+  if(!Array.isArray(client.snapshot?.capabilities)||client.snapshot.lastOperation?.status!=='pending'){autoCheck();return;}
   void run(async()=>{
    await client.refresh();loadedAt=Date.now();const {type,status}=client.snapshot?.lastOperation??{};
    if(status==='pending'){notice('Операция выполняется…','warn');return;}
@@ -926,6 +1184,13 @@ export function mountOwnerUi(doc,client=createOwnerClient()){
     notice(status==='succeeded'?(type==='subscription-select'?'Подписка выбрана. Серверы обновлены.':'Подписка обновлена. Туннель не прерывался.'):'Обновление не подтверждено. Проверь состояние; повтора нет.',status==='succeeded'?'good':'warn');return;
    }
    void readDiagnostics();
+   if(type==='profile-switch'){
+    const op=client.snapshot.lastOperation;
+    if(status==='succeeded'){
+     doc.defaultView.location.hash='overview';notice(client.snapshot.observed.running?'Сервер переключён. HTTPS проверен.':'Сервер назначен для следующего запуска.','good');
+    }else notice(op.rolledBack?'Новый сервер не прошёл проверку. Вернули прежний сервер.':'Переключение не подтверждено. Обнови состояние.','warn');
+    return;
+   }
    if(isMembership(type)){notice('Проверь обновлённый список подписок.','warn');return;}
    notice(status==='succeeded'?'Результат подтверждён.':'Результат не подтверждён. Проверь состояние перед повтором.',status==='succeeded'?'good':'warn');
   },'Проверка операции…');
@@ -980,7 +1245,16 @@ function renderRows(){
    const mark=el('span','node-mark',selector.replace(/^node-/,'').padStart(2,'0'));mark.setAttribute('aria-hidden','true');const body=el('span','node-body');
    // Strip only a suffix proven to be the protocol; provider names may contain dots.
    const nameOnly=protocol&&name.endsWith(' · '+protocol)?name.slice(0,-(' · '+protocol).length):name;
-   body.append(el('strong','server-name',nameOnly),el('small','server-meta',protocol||selector));
+   const nameLabel=el('strong','server-name',nameOnly);
+   if(item.dataset.foRank){
+    const rank=el('span','fo-rank',item.dataset.foRank+' ');rank.title='Приоритет в избранном';nameLabel.prepend(rank);
+   }
+   body.append(nameLabel,el('small','server-meta',protocol||selector));
+   if(item.dataset.fo){
+    const meta=el('small','fo-meta',item.dataset.fo);meta.dataset.tone=item.dataset.foTone;
+    if(item.dataset.foTime)meta.title='Проверка · '+item.dataset.foTime;
+    body.append(meta);
+   }
    const latency=el('span','node-latency'),value=el('span','server-ping-value',ping||'—');value.dataset.tone=pingTone||'neutral';latency.title=pingHint||'Нет замера';latency.append(value,el('small','server-ping-history',pingHistory));
    button.append(mark,body,latency,el('span','row-state'));item.replaceChildren(button);
   }

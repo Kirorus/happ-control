@@ -21,7 +21,7 @@ async function readPrivateJson(path){
 async function syncDir(path){const f=await open(path,constants.O_RDONLY|constants.O_DIRECTORY|constants.O_NOFOLLOW);try{await f.sync();}finally{await f.close();}}
 async function boundedWorker(channel,version,directory){
  const worker=fileURLToPath(new URL('./maintenance-stage-worker.mjs',import.meta.url));
- await promisify(execFile)('/usr/bin/prlimit',['--as=2147483648:2147483648','--cpu=20:20','--',process.execPath,'--max-old-space-size=128',worker,channel,version,directory],{timeout:150000,killSignal:'SIGKILL',maxBuffer:1024,env:{PATH:'/usr/bin:/bin',LANG:'C.UTF-8',HOME:'/nonexistent'}});
+ await promisify(execFile)('/usr/bin/prlimit',['--as=2147483648:2147483648','--cpu=20:20','--',process.execPath,'--disable-wasm-trap-handler','--max-old-space-size=128',worker,channel,version,directory],{timeout:150000,killSignal:'SIGKILL',maxBuffer:1024,env:{PATH:'/usr/bin:/bin',LANG:'C.UTF-8',HOME:'/nonexistent'}});
 }
 export function createMaintenanceStage({runtimeRoot,run=boundedWorker,now=Date.now}={}){
  if(typeof runtimeRoot!=='string'||resolve(runtimeRoot)!==runtimeRoot||typeof run!=='function')throw Error('Explicit staging root required');

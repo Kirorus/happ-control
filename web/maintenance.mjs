@@ -174,7 +174,7 @@ export async function stageRelease(review,{fetcher=globalThis.fetch}={}){
 // handles downloaded bytes. This entrypoint has no caller-supplied commands.
 async function boundedReceipt(review){
  const worker=fileURLToPath(new URL('./release-receipt-worker.mjs',import.meta.url));
- const {stdout}=await promisify(execFile)('/usr/bin/prlimit',['--as=2147483648:2147483648','--cpu=20:20','--',process.execPath,'--max-old-space-size=128',worker,JSON.stringify(review)],{timeout:125000,killSignal:'SIGKILL',maxBuffer:4096,env:{PATH:'/usr/bin:/bin',LANG:'C.UTF-8',HOME:'/nonexistent'}});
+ const {stdout}=await promisify(execFile)('/usr/bin/prlimit',['--as=2147483648:2147483648','--cpu=20:20','--',process.execPath,'--disable-wasm-trap-handler','--max-old-space-size=128',worker,JSON.stringify(review)],{timeout:125000,killSignal:'SIGKILL',maxBuffer:4096,env:{PATH:'/usr/bin:/bin',LANG:'C.UTF-8',HOME:'/nonexistent'}});
  return JSON.parse(stdout);
 }
 

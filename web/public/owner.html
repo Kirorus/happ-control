@@ -50,7 +50,39 @@ main{display:flex;min-height:0;flex:1}.wrap{flex:1;min-width:0;overflow-y:auto;o
 @media(max-width:365px){.filter-fields{right:0}.nav a{font-size:10px}}
 @media(prefers-reduced-motion:no-preference){.view:not([hidden]),.subpage:not([hidden]),dialog[open]{animation:arrive 130ms cubic-bezier(.2,.75,.25,1)}.nav a,.node-row,button{transition:background-color 100ms,color 100ms,box-shadow 100ms}@keyframes arrive{from{opacity:.65;transform:translateY(3px)}to{opacity:1;transform:none}}}
 #membership-add{margin-inline-start:auto}#membership-fields{display:grid;gap:6px}#membership-fields input{width:100%;min-width:0}#membership-dialog{max-width:min(28rem,94vw)}
-#maintenance-cards{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:12px}#maintenance-cards .card{min-width:0}#maintenance-cards .primary{width:100%}#maintenance-cards .mini-note{overflow-wrap:anywhere}@media(max-width:760px){#maintenance-cards{grid-template-columns:minmax(0,1fr)}}</style></head>
+#maintenance-cards{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:12px}#maintenance-cards .card{min-width:0}#maintenance-cards .primary{width:100%}#maintenance-cards .mini-note{overflow-wrap:anywhere}@media(max-width:760px){#maintenance-cards{grid-template-columns:minmax(0,1fr)}}
+.fo-panel{display:grid;gap:9px;min-width:0;padding:16px}.fo-head,.fo-actions{display:flex;flex-wrap:wrap;align-items:center;gap:8px}.fo-head{justify-content:space-between}.fo-panel h2{font-size:16px}.fo-panel summary{font-size:14px;cursor:pointer}.fo-panel details[open],.fo-panel label,.fo-panel #fo-history,#fo-tools{display:grid;gap:8px;min-width:0}.fo-panel label{font-size:14px;overflow-wrap:anywhere}.fo-panel details[open] summary{margin-bottom:8px}.fo-panel select{min-width:0;width:100%}.fo-panel #fo-profiles label,.fo-actions label{display:flex;align-items:center;gap:6px;font-size:13px}.fo-panel input,.fo-actions input{width:17px;height:17px;min-height:0;accent-color:var(--accent);flex:none}.fo-panel #fo-switch{display:inline-flex;align-items:center;gap:8px;min-height:38px;border-radius:22px;font-size:14px;padding:6px 12px}.fo-panel #fo-switch::before{content:"";width:29px;height:17px;background:radial-gradient(circle at 8.5px center,#fff 5.5px,transparent 6px),var(--muted);border-radius:14px}.fo-panel #fo-switch[aria-checked=true]{background:var(--tint);color:var(--accent)}.fo-panel #fo-switch[aria-checked=true]::before{background:radial-gradient(circle at 20.5px center,#fff 5.5px,transparent 6px),var(--accent)}.fo-actions button{font-size:13px;padding:6px 10px;min-height:36px}.fo-actions button[aria-pressed=true],.fo-meta{color:var(--accent)}.fo-meta{white-space:normal;font-size:12px;overflow-wrap:anywhere}.fo-panel[hidden],#fo-tools[hidden],#fo-profiles[hidden]{display:none!important}@media(max-width:760px){.fo-panel{padding:12px;margin:10px 0}.fo-panel h2{font-size:15px}.fo-panel #fo-switch{min-height:42px}.fo-actions button{min-height:40px}}
+#fo-health{display:grid;gap:2px;padding-block:8px;border-block:1px solid var(--line)}
+#fo-health span{font-size:12px;font-variant-numeric:tabular-nums}
+.fo-meta[data-tone=neutral]{color:var(--muted)}
+#fo-health [data-tone=good],.fo-meta[data-tone=good]{color:var(--good)}
+.fo-panel [data-tone=warn],.fo-meta[data-tone=warn]{color:var(--warn)}
+#fo-history{max-height:34dvh;overflow:auto;scrollbar-width:thin;overflow-wrap:anywhere}
+#fo-history>div{display:grid;gap:3px;border-top:1px solid var(--line);padding-top:8px}
+#fo-history time{font-size:12px;font-variant-numeric:tabular-nums}
+#fo-history strong{color:var(--text)}
+#fo-history strong[data-tone=warn]{color:var(--warn)}
+#fo-profiles{max-height:30dvh;overflow:auto;scrollbar-width:thin}
+.fo-profile{display:flex;align-items:center;gap:6px;min-width:0;padding:3px 1px;border-block-start:1px solid var(--line)}
+.fo-profile label{flex:1;min-width:0;min-height:38px;cursor:pointer}
+.fo-profile label:has(:checked){color:var(--text)}
+.fo-profile strong,.fo-rank{color:var(--accent);font-variant-numeric:tabular-nums}
+.fo-profile button{flex:none;padding-inline:8px;font-size:12px}
+.fo-profile :focus-visible{outline-offset:-1px}
+#fo-settings>strong{font-size:14px}
+#fo-settings>summary{color:var(--accent)}
+#fo-settings>p,#fo-settings>strong{display:block;margin-block:8px}
+/* Keep the sticky selection bar inside the server list, below the API controls. */
+.server-choices{display:contents}
+@media(max-width:760px){
+ #fo-tools:not([hidden])~.server-choices{display:grid;gap:inherit;min-width:0}
+ .fo-actions{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));align-items:stretch}
+ .fo-actions label{grid-column:2;grid-row:1;justify-content:center}
+ .fo-actions button{padding-inline:6px;min-height:42px}
+}
+.fo-panel #fo-switch:not([role])::before{display:none}
+.fo-panel #fo-switch:not([role]):enabled{color:var(--warn);border-color:currentColor}
+</style></head>
 <body data-view="overview">
 <div class="layout">
 <header class="masthead"><div class="mast-inner">
@@ -80,6 +112,19 @@ main{display:flex;min-height:0;flex:1}.wrap{flex:1;min-width:0;overflow-y:auto;o
    <div class="endpoint"><small id="endpoint-caption">Сервер</small><strong id="active-node">Неизвестно</strong><span id="connection-profile">—</span></div>
    <span id="observation" class="badge">Нет данных</span><p id="observation-help" hidden></p>
   </article>
+  <article class="card fo-panel" id="fo-card" hidden>
+   <div class="fo-head"><h2 id="fo-title">Автосмена сервера</h2><button id="fo-switch" type="button" role="switch" aria-labelledby="fo-title" aria-describedby="fo-hint" aria-checked="false" disabled>—</button></div>
+   <p id="fo-hint" class="mini-note" role="status">Читаем настройку…</p>
+   <div id="fo-health" class="mini-note" hidden></div>
+   <details id="fo-settings" hidden><summary>Приоритеты и история</summary>
+    <label>Откуда брать замену<select id="fo-strategy" aria-describedby="fo-order"><option value="reserve">Только избранные</option><option value="auto">Разрешённые подписки</option></select></label>
+    <p class="mini-note" id="fo-order"></p>
+    <div id="fo-profiles" role="group" aria-label="Разрешённые подписки по приоритету"></div>
+    <p class="mini-note" id="fo-pool"></p>
+    <p class="mini-note">После трёх сбоев подряд или повторных ошибок запуска проверим замену. Нужен ответ и от OpenAI, и от Telegram. Ручная остановка всегда действует.</p>
+    <strong>Последние переключения</strong><div class="mini-note" id="fo-history"></div>
+   </details>
+  </article>
   <article class="line-check"><div class="check-head"><h2>Проверка HTTPS</h2><a href="#overview/history">История ↗</a></div><p id="tunnel-result" aria-live="polite">Нет замера</p><button type="button" id="tunnel-check" disabled>Измерить задержку</button></article>
  </div><div id="desk-catalog"></div></div>
  <div class="subpage" data-route="overview/history"><article class="card"><label for="tunnel-history-sort">Сортировка</label><select id="tunnel-history-sort"><option value="time">Сначала новые</option><option value="latency">По задержке</option></select><ul class="bounded" id="tunnel-history"></ul></article></div>
@@ -90,7 +135,23 @@ main{display:flex;min-height:0;flex:1}.wrap{flex:1;min-width:0;overflow-y:auto;o
 <button type="button" id="instance-mode-review" disabled>Проверить изменение</button><p id="instance-mode-review-text" class="mini-note" role="status"></p>
 <button type="button" class="primary" id="instance-mode-confirm" disabled>Подтвердить сохранение</button><button type="button" id="instance-mode-cancel" disabled>Отмена</button></div><div id="instance-proxy" hidden><h3>Локальные прокси</h3><label for="instance-http">HTTP / HTTPS CONNECT</label><div class="fieldrow"><input readonly id="instance-http"><button type="button" id="instance-http-copy">Копировать</button></div><p id="instance-http-health" class="mini-note">—</p><label for="instance-socks">SOCKS5</label><div class="fieldrow"><input readonly id="instance-socks"><button type="button" id="instance-socks-copy">Копировать</button></div><p id="instance-socks-health" class="mini-note">—</p><p class="mini-note">Только 127.0.0.1. Для LAN нужен защищённый frontend.</p><p id="instance-policy" class="mini-note"></p></div></div><div class="row"><div><strong>Автозапуск</strong><p id="autostart-state">—</p></div><button type="button" id="autostart" disabled>Включить</button></div><div class="row"><div><strong>Health check</strong><p id="health-state">—</p></div><button type="button" id="health" disabled>Включить</button></div></article>
 <details class="card"><summary>Последнее действие <span class="badge" id="operation-status">Операций нет</span></summary><dl class="kv"><dt>Действие</dt><dd id="operation-type">—</dd><dt>Запрошено</dt><dd id="operation-desired">—</dd></dl><details id="desired-rules-wrap" hidden><summary>Запрошенные правила</summary><ul class="bounded" id="desired-rules"></ul></details></details></section>
-<section class="view" id="inventory" aria-labelledby="inventory-title"><article class="card"><div class="card-head"><h2 id="inventory-title">Серверы</h2><div class="inventory-actions"><span id="inventory-count" class="badge">—</span><button type="button" id="server-ping" disabled>↻ Проверить все</button></div></div><p id="inventory-profile" class="mini-note">—</p><p id="server-ping-status" class="mini-note" aria-live="polite">Нет замеров · Xray Observatory</p><progress id="server-ping-progress" value="0" max="1" hidden aria-label="Прогресс проверки серверов"></progress><p id="server-ping-path" class="mini-note">—</p><div class="toolbar"><input id="server-search" type="search" autocomplete="off" aria-label="Поиск серверов" placeholder="Поиск сервера"><select id="server-protocol" aria-label="Протокол"><option value="">Все протоколы</option></select><select id="server-country" aria-label="Страна в названии"><option value="">Все страны</option></select><select id="server-sort" aria-label="Сортировка"><option value="index">По номеру</option><option value="name">По имени</option><option value="ping">По задержке</option></select></div><ul class="server-list" id="server-list"></ul><div class="selection-bar"><select id="node-select" aria-label="Выбранный сервер" disabled><option>Выбрать сервер</option></select><button type="button" id="select-node" class="primary" disabled>Выбрать сервер</button></div><details><summary>Об измерениях</summary><p>Страна — по названию. Неудачный тест не доказывает недоступность сервера. Подключение не меняется; история — до 8 серий, до перезапуска панели.</p></details></article></section>
+<section class="view" id="inventory" aria-labelledby="inventory-title"><article class="card"><div class="card-head"><h2 id="inventory-title">Серверы</h2><div class="inventory-actions"><span id="inventory-count" class="badge">—</span><button type="button" id="server-ping" disabled>↻ Проверить все</button></div></div><p id="inventory-profile" class="mini-note">—</p>
+ <div id="fo-tools" hidden>
+  <div class="fo-actions">
+   <button type="button" id="fo-scan" aria-describedby="fo-results">Проверить API</button>
+   <button type="button" id="fo-favorite" aria-pressed="false">☆ В избранное</button>
+   <button type="button" id="fo-promote" aria-label="Поставить выбранный сервер первым в избранном" hidden>↑ На первое место</button>
+   <label><input id="fo-only" type="checkbox"> Только рабочие</label>
+  </div>
+  <p class="mini-note" id="fo-results" role="status"></p>
+ </div>
+ <p id="server-ping-status" class="mini-note" aria-live="polite">Нет замеров · Xray Observatory</p><progress id="server-ping-progress" value="0" max="1" hidden aria-label="Прогресс проверки серверов"></progress><p id="server-ping-path" class="mini-note">—</p>
+ <div class="toolbar"><input id="server-search" type="search" autocomplete="off" aria-label="Поиск серверов" placeholder="Поиск сервера"><select id="server-protocol" aria-label="Протокол"><option value="">Все протоколы</option></select><select id="server-country" aria-label="Страна в названии"><option value="">Все страны</option></select><select id="server-sort" aria-label="Сортировка"><option value="index">По номеру</option><option value="name">По имени</option><option value="ping">По задержке</option><option value="https">По отклику API</option><option value="favorites">По приоритету ★</option></select></div>
+ <div class="server-choices">
+  <ul class="server-list" id="server-list"></ul>
+  <div class="selection-bar"><select id="node-select" aria-label="Выбранный сервер" disabled><option>Выбрать сервер</option></select><button type="button" id="select-node" class="primary" disabled>Выбрать сервер</button></div>
+ </div>
+ <details><summary>Об измерениях</summary><p>Страна — по названию. Неудачный тест не доказывает недоступность сервера. Подключение не меняется; история — до 8 серий, до перезапуска панели.</p></details></article></section>
 <section class="view" id="subscriptions" aria-labelledby="subscriptions-title"><article class="card"><div class="card-head"><h2 id="subscriptions-title">Профили</h2><span class="badge" id="subscription-count">—</span><button type="button" id="membership-add" disabled hidden>Добавить подписку</button></div><p id="subscription-status" class="mini-note">Нет данных</p><div id="subscription-list"></div><details><summary>Источник данных</summary><p>Локальный кэш.</p><p id="subscription-operator-note">Управление профилями недоступно.</p></details></article><article class="card stack" id="managed-subscriptions" hidden><div class="card-head"><h2>Изменить подписку</h2><button type="button" id="managed-refresh" disabled>Обновить</button></div><p id="managed-current" aria-live="polite">—</p><div class="action-step" id="managed-choose-step"><h3>Профиль</h3><div class="fieldrow"><select id="managed-profile" aria-label="Профиль" disabled></select><button type="button" id="managed-use" disabled>Выбрать</button><button type="button" id="managed-remove" class="warning" disabled>Удалить</button></div></div><div class="action-step"><p id="managed-proposal" aria-live="polite">Нет предложения.</p><div class="fieldrow" id="managed-approve-step"><select id="managed-selector" aria-label="Сервер после изменения" disabled></select><button type="button" id="managed-approve" class="primary" disabled>Подтвердить</button></div><div class="managed-actions"><button type="button" id="managed-publish" class="primary" disabled>Применить</button><button type="button" id="managed-rollback" class="warning" disabled>Откатить</button><button type="button" id="managed-cancel" disabled>Отменить</button><button type="button" id="managed-accept" class="primary" disabled>Принять результат</button></div></div><p class="mini-note" id="managed-result" aria-live="polite">—</p><details><summary>Условия изменения</summary><p>Останови клиент перед изменением. Запуск — отдельно. Импорт и обновление у поставщика недоступны.</p><a class="chip-link" href="#overview">К подключению →</a></details></article></section>
 <section class="view" id="routing" aria-labelledby="routing-title"><article class="routing-library routing-workspace" id="routing-library" hidden aria-labelledby="routing-library-title">
  <div class="routing-catalog card">

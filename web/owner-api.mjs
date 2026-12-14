@@ -8,6 +8,35 @@ function error(status,message){return response(status,{error:message});}
 const validVersion=v=>typeof v==='string'&&/^v(?:0|[1-9]\d{0,5})\.(?:0|[1-9]\d{0,5})\.(?:0|[1-9]\d{0,5})$/.test(v);
 const validDigest=v=>typeof v==='string'&&/^[a-f0-9]{64}$/.test(v);
 function exactBody(b){return b!==null&&typeof b==='object'&&!Array.isArray(b)&&Object.getPrototypeOf(b)===Object.prototype&&Reflect.ownKeys(b).length===2&&Object.hasOwn(b,'revision')&&Object.hasOwn(b,'action')&&Number.isSafeInteger(b.revision)&&b.revision>=0;}
+function validFailover(action){
+ const exact=(obj,fields)=>obj!==null&&typeof obj==='object'&&Object.getPrototypeOf(obj)===Object.prototype&&
+  Reflect.ownKeys(obj).length===fields.length&&fields.every(k=>Object.hasOwn(obj,k));
+ if(!exact(action,['type','value']))return false;
+ const v=action.value,cmd=v?.command;
+ if(typeof cmd!=='string')return false;
+ if(cmd==='disable')return exact(v,['command']);
+ const fields=['command'];
+ // Older callers may omit the page to use the assigned profile.
+ if(Object.hasOwn(v,'page')||cmd.startsWith('promote-')){
+  if(!Number.isSafeInteger(v.page)||v.page<0||v.page>2000)return false;
+  fields.push('page');
+ }
+ if(cmd==='read')return exact(v,fields);
+ if(!validDigest(v.ticket)||!Number.isSafeInteger(v.revision)||v.revision<0)return false;
+ fields.push('ticket','revision');
+ if(['profile','favorite','promote-profile','promote-favorite'].includes(cmd)){
+  if(!Number.isSafeInteger(v.number)||v.number<1||v.number>2000)return false;
+  fields.push('number');
+  if(cmd==='favorite'||cmd==='promote-favorite'){
+   if(typeof v.id!=='string'||!/^node-[1-9]\d{0,3}$/.test(v.id)||Number(v.id.slice(5))>4096)return false;
+   fields.push('id');
+  }
+ }else if(cmd==='strategy'){
+  if(!['auto','reserve'].includes(v.strategy))return false;
+  fields.push('strategy');
+ }else if(!['enable','scan','cancel'].includes(cmd))return false;
+ return exact(v,fields);
+}
 export function createOwnerApi({auth,modeSettings,controller,diagnostics,releaseCheck,releasePrepare,tunnelCheck,subscriptionFixture,serverPing,routingLibrary}){
  if(typeof auth?.authorize!=='function'||typeof auth?.logout!=='function'||typeof controller?.execute!=='function'||typeof controller?.snapshot!=='function')throw Error('Incomplete API dependencies');
  let sample=null,sessionToken;
@@ -47,7 +76,7 @@ export function createOwnerApi({auth,modeSettings,controller,diagnostics,release
   if(path==='/api/tunnel-check'){
    if(method!=='POST')return error(405,'Method not allowed');
    if(typeof tunnelCheck!=='function')return error(404,'Tunnel check not configured');
-   try{const r=await tunnelCheck();if(!auth.authorize(request).ok)return error(401,'Access denied');return response(200,{kind:r.kind,status:r.status,ms:r.ms,selected:r.selected,at:r.at});}catch{return error(503,'Tunnel check unavailable');}
+   try{const r=await tunnelCheck();if(!auth.authorize(request).ok)return error(401,'Access denied');return response(200,{kind:r.kind,status:r.status,ms:r.ms,selected:r.selected,at:r.at,...(validDigest(r.ticket)?{ticket:r.ticket}:{})});}catch{return error(503,'Tunnel check unavailable');}
   }
   if(path==='/api/release'){
    if(method!=='GET')return error(405,'Method not allowed');
@@ -85,6 +114,32 @@ export function createOwnerApi({auth,modeSettings,controller,diagnostics,release
   if(path==='/api/action'){
    if(method!=='POST')return error(405,'Method not allowed');
    const snapshot=controller.snapshot();
+   if(exactBody(body)&&body.action?.type==='failover'){
+    const v=body.action.value,cmd=v?.command;
+    if(typeof modeSettings!=='function')return error(404,'Unavailable');
+    if(!validFailover(body.action))return error(400,'Invalid policy');
+    const allowed=()=>{
+     if(auth.authorize(request).ok!==true)return false;
+     if(cmd==='disable')return true; // Cancellation never needs a fresh catalog.
+     const current=controller.snapshot(),o=current?.observed;
+     return current?.revision===body.revision&&!current.readOnly&&!controller.readOnly&&current.lastOperation?.status!=='pending'&&
+      o?.profileNavigation===true&&['proxy','tun'].includes(o.connectionMode)&&!['external','recovery'].includes(o.connectionIssue)&&
+      (cmd==='read'||(!o.pendingApply&&o.catalogRevision===v.ticket));
+    };
+    if(!allowed())return error(409,'State changed; reload');
+    try{
+     const r=await modeSettings({op:'failover',value:v},allowed);
+     if(!allowed())return error(409,'State changed; reload');
+     if(!r?.ok||typeof r.failover?.enabled!=='boolean'||!Number.isSafeInteger(r.failover.revision))throw Error();
+     return response(200,r.failover);
+    }catch{return error(409,'Cannot verify recovery policy');}
+   }
+   if(exactBody(body)&&body.action?.type==='profile-preview'&&typeof controller.previewProfile==='function'){
+    const allowed=()=>auth.authorize(request).ok===true;
+    try{const data=await controller.previewProfile(body.action,body.revision,allowed);
+     return allowed()?response(200,data):error(401,'Access denied');
+    }catch{return error(409,'Profile unavailable; reload');}
+   }
    if(snapshot?.readOnly===true)return error(403,'Read-only console');
    if(!exactBody(body))return error(400,'Invalid operation');
    if(snapshot?.lastOperation?.status==='pending')return error(409,'State changed; reload');

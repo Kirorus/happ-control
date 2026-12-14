@@ -28,15 +28,22 @@ function membershipValue(action,before){
 const membershipOps=['subscription-add','subscription-remove'];
 const membershipCaps=o=>o?.membershipAvailable===true&&typeof o.catalogRevision==='string'&&o.catalogRevision.length===64&&/^[a-f0-9]{64}$/.test(o.catalogRevision)&&
  (o.running?Number.isSafeInteger(o.connectionProfile)&&o.connectionProfile>=1&&typeof o.connectedNode==='string':o.connectionProfile===null&&o.connectedNode===null&&o.connectedLabel===null&&!o.connectionPending)?[...caps,...membershipOps]:[...caps];
-const membershipExpected=({membershipAvailable,...raw})=>raw;
+const membershipExpected=({membershipAvailable,profileNavigation,...raw})=>raw;
+function profileValue(v,o,switching){
+ if(!o?.profileNavigation||!membershipFields(v,switching?['number','ticket','id']:['number','ticket'])||
+    !Number.isSafeInteger(v.number)||v.number<1||v.number>2000||typeof v.ticket!=='string'||v.ticket!==o.catalogRevision||
+    (switching&&(typeof v.id!=='string'||!/^node-[1-9][0-9]{0,3}$/.test(v.id))))throw Error('Operation rejected');
+ return {...v};
+}
 const issues=new Set(['external','network-pending','policy-busy','recovery','launch-failed']);
 const locked=o=>o?.connectionIssue==='external'||o?.connectionIssue==='recovery';
 function availableCaps(o){
  if(!o||locked(o))return [];
  if(!o.connectionMode)return membershipCaps(o);
  if(o.retryPending)return ['power'];
- if(o.pendingApply===true)return ['power',...(o.autostart?['autostart']:[]),...(o.running?['subscription-refresh']:[])];
- const out=['health-check'];
+ const cross=o.profileNavigation&&o.selectedProfile>0?['profile-switch']:[];
+ if(o.pendingApply===true)return [...cross,'power',...(o.autostart?['autostart']:[]),...(o.running?['subscription-refresh']:[])];
+ const out=['health-check',...cross];
  if(o.selected!==null||o.running)out.push('power');
  if(o.selected!==null||o.autostart)out.push('autostart');
  if(o.serverIds.length)out.push('select');
@@ -74,6 +81,7 @@ function project(reply){
      (locked(o)&&reply.membershipAvailable!==false))throw Error('Invalid connection state');
   result.connectionIssue=o.connectionIssue;
  }
+ if(reply.profileNavigation===true&&o.connectionMode&&o.catalogRevision)result.profileNavigation=true;
  if(Object.hasOwn(reply,'membershipAvailable')){
   if(typeof reply.membershipAvailable!=='boolean')throw Error('Invalid broker observation');
   result.membershipAvailable=reply.membershipAvailable;
@@ -84,7 +92,7 @@ export function brokerRequest(request,authorize=()=>true,socketPath){if(typeof s
  return new Promise((resolve,reject)=>{
  const sock=createConnection({path:socketPath});let text='',done=false;
  const finish=(err,value)=>{if(done)return;done=true;sock.destroy();err?reject(err):resolve(value);};
- const deadline=setTimeout(()=>finish(Error('Broker timeout')),115000);sock.once('close',()=>clearTimeout(deadline));sock.on('error',()=>finish(Error('Broker unavailable')));
+ const deadline=setTimeout(()=>finish(Error('Broker timeout')),175000);sock.once('close',()=>clearTimeout(deadline));sock.on('error',()=>finish(Error('Broker unavailable')));
  sock.once('connect',()=>{try{if(authorize()!==true)throw Error();sock.end(JSON.stringify(request)+'\n');}catch{finish(Error('Operation rejected'));}});
  sock.setEncoding('utf8');sock.on('data',chunk=>{text+=chunk;if(text.length>512*1024)finish(Error('Broker response too large'));});
  sock.on('end',()=>{try{const result=JSON.parse(text);if(result.ok!==true)throw Error('Broker rejected');finish(null,result);}catch{finish(Error('Broker unavailable or rejected'));}});
@@ -127,6 +135,17 @@ export function createLiveOwnerController(request=brokerRequest){
   });
   flight={scope,result};return result;
  }
+ async function previewProfile(action,rev,authorize){
+  const before=state.observed;
+  if(!membershipFields(action,['type','value'])||action.type!=='profile-preview'||rev!==state.revision||state.lastOperation?.status==='pending')throw Error('Stale revision');
+  const value=profileValue(action.value,before,false);
+  const allowed=()=>authorize()===true&&state.revision===rev&&state.observed===before;
+  const {preview:p}=await request({op:'profile-preview',value},allowed);
+  if(!allowed()||p?.ticket!==value.ticket||p.number!==value.number||!Array.isArray(p.serverIds)||p.serverIds.length>4096||
+     !Array.isArray(p.serverLabels)||p.serverLabels.length!==p.serverIds.length||!p.serverIds.every((id,i)=>id===`node-${i+1}`)||
+     !p.serverLabels.every(l=>typeof l==='string'&&l.length>0&&l.length<=240&&!/[\p{Cc}\p{Cf}<>]|:\/\//u.test(l)))throw Error('Bad profile');
+  return {...value,serverIds:p.serverIds,serverLabels:p.serverLabels};
+ }
  function execute(action,rev,authorize=()=>true){
   // Split the queue at submission, not when a deferred writer finally runs.
   invalidateReads();
@@ -137,6 +156,28 @@ export function createLiveOwnerController(request=brokerRequest){
   if(authorize()!==true)throw Error('Operation rejected');
   if(before.retryPending&&(action.type!=='power'||action.value!==false))throw Error('Cancel retry first');
   const type=action.type,revision=state.revision+1;
+  if(type==='profile-switch'){
+   const value=profileValue(action.value,before,true);
+   if(!before.pendingApply&&value.number===before.selectedProfile&&value.id===before.selected)throw Error('Already selected');
+   const op={type,revision,desired:`${value.number} · ${value.id}`};
+   state={...state,revision,observed:null,proposal:null,lastOperation:{...op,status:'pending'}};
+   void (async()=>{
+    let result=null,rolledBack=false;
+    try{
+     const reply=await request({op:type,value,expected:membershipExpected(before)},authorize);
+     result=project(reply);rolledBack=reply.rolledBack===true;
+    }catch{}
+    const stable=result&&result.autostart===before.autostart&&result.running===before.running&&result.pendingApply===false&&
+     result.connectionMode===before.connectionMode&&result.catalogRevision!==before.catalogRevision&&result.healthCheck===before.healthCheck&&
+     same(result.exclusions,before.exclusions)&&!locked(result)&&!result.retryPending;
+    const matches=(profile,id)=>stable&&result.selectedProfile===profile&&result.selected===id&&
+     (!before.running||result.connectionProfile===profile&&result.connectedNode===id);
+    const success=!rolledBack&&matches(value.number,value.id);
+    state={...state,observed:result,lastOperation:{...op,status:success?'succeeded':result?'failed':'unknown',
+     ...(rolledBack&&matches(before.selectedProfile,before.selected)?{rolledBack:true}:{})}};
+   })();
+   return snapshot();
+  }
   if(membershipOps.includes(type)){
    const value=membershipValue(action,before),desired=type==='subscription-add'?'add':String(value.number);
    state={...state,revision,proposal:null,lastOperation:{revision,type,desired,status:'pending'}};
@@ -191,7 +232,7 @@ export function createLiveOwnerController(request=brokerRequest){
   return (!!s.observed||(libraryOnly&&offline&&s.revision===0))&&!s.readOnly&&s.lastOperation?.status!=='pending'&&
    (revision===undefined||s.revision===revision)&&s.revision===state.revision;
  }
- return Object.freeze({snapshot,refresh,execute,invalidateReads,prepareWrite,
+ return Object.freeze({snapshot,refresh,execute,previewProfile,invalidateReads,prepareWrite,
   get readGeneration(){return `${generation}:${state.revision}:${state.lastOperation?.status}`;},
   get readOnly(){return readOnly()||state.lastOperation?.status==='pending';}
  });
